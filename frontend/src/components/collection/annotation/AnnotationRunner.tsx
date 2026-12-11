@@ -16,6 +16,7 @@ import {
   AnnotationRunRead,
   AnnotationRead,
   AnnotationRunUpdate,
+  type RunModel,
 } from '@/client';
 import { FormattedAnnotation, TimeAxisConfig } from '@/lib/annotations/types';
 import AnnotationResultsChart from './AnnotationResultsChart';
@@ -121,6 +122,7 @@ export default function AnnotationRunner({
   const {
     retryJobFailures: retryJobFailuresHere,
     continueRun: continueRunHere,
+    setRunModel: setRunModelHere,
     isRetryingJob,
     retrySingleResult: hookRetrySingleResult,
     isRetryingResultId,
@@ -135,6 +137,7 @@ export default function AnnotationRunner({
   const changed = useCallback(<T,>(p: Promise<T>): Promise<T> => p.finally(() => onRunChanged?.()), [onRunChanged]);
   const retryJobFailures = useCallback((id: number) => changed(Promise.resolve(retryJobFailuresHere(id))), [changed, retryJobFailuresHere]);
   const continueRun = useCallback((id: number) => changed(Promise.resolve(continueRunHere(id))), [changed, continueRunHere]);
+  const setRunModel = useCallback((id: number, model: RunModel) => changed(setRunModelHere(id, model)), [changed, setRunModelHere]);
 
   // BYOK keys live in browser state and are passed into the run config at
   // submission time. Extension flows have to inject fresh keys too — the
@@ -783,6 +786,7 @@ export default function AnnotationRunner({
           onUpdateRun={handleUpdateRun}
           onRetryJobFailures={retryJobFailures}
           onContinueRun={continueRun}
+          onSetRunModel={setRunModel}
           onSaveDashboard={saveDashboard}
           onUpdateDashboardConfig={updateDashboardConfig}
           onAddPanel={addPanel}

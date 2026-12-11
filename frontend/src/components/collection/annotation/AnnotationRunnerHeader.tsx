@@ -63,7 +63,7 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { toast } from 'sonner';
-import { AnnotationRunRead, AnnotationSchemaRead, type RunLedgerSummary, type RunSchemaState } from '@/client';
+import { AnnotationRunRead, AnnotationSchemaRead, type RunLedgerSummary, type RunModel, type RunSchemaState } from '@/client';
 import { useRunResults } from '@/lib/annotations/ledger';
 import { since } from '@/lib/since';
 import { DashboardConfig, PanelViewConfig, useAnnotationRunStore } from '@/zustand_stores/useAnnotationRunStore';
@@ -71,6 +71,7 @@ import { useInfospaceStore } from '@/zustand_stores/storeInfospace';
 import { FormattedAnnotation } from '@/lib/annotations/types';
 import { stripOrder } from '@/lib/annotations/strip';
 import ShareAnnotationRunDialog from './ShareAnnotationRunDialog';
+import { RunModelPicker, modelName, pinnedModel } from './RunModelPicker';
 import { VariableSplittingControls } from './VariableSplittingControls';
 import { useCanons } from '@/hooks/useCanons';
 import { useScrollEdges } from '@/hooks/useScrollEdges';
@@ -104,9 +105,6 @@ function formatSpan(seconds: number) {
   if (m < 60) return `${m}m ${String(s % 60).padStart(2, '0')}s`;
   return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`;
 }
-
-/** A model as people name it: the file, not the path, and no extension. */
-const modelName = (m: string) => m.split('/').pop()!.replace(/\.(gguf|bin|safetensors)$/i, '');
 
 const fmt = (n: number) => n.toLocaleString();
 
@@ -403,6 +401,7 @@ function Failures({
   onRetry,
   retryDisabled,
   isRetrying,
+  onRestart,
 }: {
   run: AnnotationRunRead;
   failed: number;
@@ -410,6 +409,8 @@ function Failures({
   onRetry: () => void;
   retryDisabled: boolean;
   isRetrying: boolean;
+  /** The run itself failed: put it back in the queue, once its cause is dealt with. */
+  onRestart?: () => void;
 }) {
   return (
     <AnimatePresence initial={false}>
@@ -435,6 +436,17 @@ function Failures({
                 >
                   <RefreshCw className={cn('h-3 w-3 stroke-[1.5]', isRetrying && 'animate-spin')} />
                   Retry
+                </button>
+              )}
+              {onRestart && (
+                <button
+                  type="button"
+                  onClick={onRestart}
+                  title="Put the run back in the queue"
+                  className={cn('flex items-center gap-1 text-hud-dim transition-colors hover:text-hud-fg', failed === 0 && 'ml-auto')}
+                >
+                  <Play className="h-3 w-3 stroke-[1.5]" />
+                  Try again
                 </button>
               )}
             </div>
@@ -592,6 +604,8 @@ interface AnnotationRunnerHeaderProps {
   onUpdateRun: (field: 'name' | 'description' | 'live', value: string | boolean) => void;
   onRetryJobFailures: (runId: number) => void;
   onContinueRun: (runId: number) => void;
+  /** Move the run onto another model, or (empty) back onto the saved default. */
+  onSetRunModel: (runId: number, model: RunModel) => Promise<unknown>;
   onSaveDashboard: () => Promise<void>;
   onUpdateDashboardConfig: (updates: Partial<DashboardConfig>) => void;
   onAddPanel: (panel: Omit<PanelViewConfig, 'id' | 'gridPos' | 'filters'>) => void;
@@ -627,6 +641,7 @@ export default function AnnotationRunnerHeader({
   onUpdateRun,
   onRetryJobFailures,
   onContinueRun,
+  onSetRunModel,
   onSaveDashboard,
   onUpdateDashboardConfig,
   onAddPanel,
@@ -724,7 +739,7 @@ export default function AnnotationRunnerHeader({
   const perSchema = summary?.per_schema ?? {};
   const annotationCount = summary?.annotations ?? 0;
   const config = (activeRun.configuration ?? {}) as Record<string, any>;
-  const model = config.model ?? config.ai_model ?? config.model_name ?? null;
+  const { provider, model } = pinnedModel(activeRun);
   const modelFlags = [
     config.justifications_enabled && 'justified',
     config.include_thoughts && 'thinking',
@@ -1004,9 +1019,11 @@ export default function AnnotationRunnerHeader({
                   icon={Cpu}
                   label="Model"
                   live={phase === 'running'}
-                  detail={(config.provider || modelFlags.length > 0) && [config.provider, ...modelFlags].filter(Boolean).join(' · ')}
+                  detail={(provider || modelFlags.length > 0) && [provider, ...modelFlags].filter(Boolean).join(' · ')}
                 >
-                  <span title={model ?? undefined}>{model ? modelName(model) : 'Default'}</span>
+                  <RunModelPicker run={activeRun} onSet={(m) => onSetRunModel(activeRun.id, m)}>
+                    {model ? modelName(model) : 'Default'}
+                  </RunModelPicker>
                 </Step>
                 {canonIds.length > 0 && (
                   <Step
@@ -1033,6 +1050,7 @@ export default function AnnotationRunnerHeader({
                 onRetry={() => activeRun.id && onRetryJobFailures(activeRun.id)}
                 retryDisabled={isProcessing || isRetryingJob}
                 isRetrying={isRetryingJob}
+                onRestart={phase === 'failed' ? () => onContinueRun(activeRun.id) : undefined}
               />
             </section>
 

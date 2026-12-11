@@ -18,7 +18,8 @@ import {
     AnnotationRead,
     AnnotationRunCreate,
     Message,
-    RunContinued
+    RunContinued,
+    RunModel
 } from '@/client';
 import {
     AnnotationSchemasService,
@@ -318,12 +319,34 @@ export function useAnnotationSystem({ autoLoadRuns = false } = {}) {
         result.verdict === 'reclaimed' ? 'Its worker had stopped. Back in the queue.'
         : result.verdict === 'dispatched' ? 'Asked a worker to pick it up.'
         : result.verdict === 'repended' ? 'New material in scope. Reading it.'
+        : result.verdict === 'restarted' ? 'Back in the queue. Trying again.'
         : result.run.status === 'running' ? 'A worker is already on it.'
         : 'Nothing left to read.',
       );
       return result;
     } catch (e: any) {
       toast.error('Could not continue the run.', { description: e.body?.detail || e.message });
+      return null;
+    }
+  }, [activeInfospace]);
+
+  // Move a run onto another model — or, given neither field, back onto the
+  // saved selection — and get it moving. The backend keeps what it replaces
+  // on the run's trail; null means the change was refused, and why was said.
+  const setRunModel = useCallback(async (runId: number, model: RunModel): Promise<RunContinued | null> => {
+    if (!activeInfospace?.id) return null;
+    try {
+      const result = await RunsService.setRunModel({ infospaceId: activeInfospace.id, runId, requestBody: model });
+      toast.success(model.model ? `Reads with ${model.model} from the next batch on.` : 'Reads with the saved default from the next batch on.', {
+        description:
+          result.verdict === 'restarted' ? 'The run is back in the queue.'
+          : result.verdict === 'repended' ? 'New material in scope. Reading it.'
+          : result.verdict ? 'Asked a worker to pick it up.'
+          : undefined,
+      });
+      return result;
+    } catch (e: any) {
+      toast.error('Could not change the model.', { description: e.body?.detail || e.message });
       return null;
     }
   }, [activeInfospace]);
@@ -398,6 +421,7 @@ export function useAnnotationSystem({ autoLoadRuns = false } = {}) {
     isAnnotating,
     retryJobFailures,
     continueRun,
+    setRunModel,
     isRetryingRun,
     error,
     schemas,
