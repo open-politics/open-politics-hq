@@ -891,6 +891,60 @@ def test_node_kind_entity_keeps_kind_meaning_what_it_says(db):
     assert ev.name == "Exhibit C"
 
 
+def test_a_property_row_without_its_subject_is_not_the_contracts_mistake(db, caplog):
+    """``about: "<role>"`` — two different things can leave a row describing
+    nobody, and only one of them is worth a line in the log.
+
+    A row the model left without a subject is a blank in the data: one row,
+    nothing to describe. A contract whose ``about`` names none of its roles is
+    a mistake that every row repeats, so it is said once and not a row at a
+    time — a live run used to write one warning per blank row per read.
+    """
+    from app.api.modules.annotation.panel_config import (
+        ForwardPropertySpec, NodeRole, Projection,
+    )
+    from app.api.modules.graph import stream
+
+    uid = _user(db, "prop")
+    iid = _infospace(db, uid, "graph-prop")
+    sid = _schema(db, iid, uid, "prop-schema")
+    a = _asset(db, iid, uid, "a")
+    r = _run(db, iid, uid, "r")
+    _annotation(db, iid, uid, r, sid, a, {
+        "document": {"profiles": [
+            {"subject": {"name": "Ada", "type": "Person"}, "position": "Minister"},
+            {"position": "Chair"},      # the model named nobody
+        ]}
+    })
+    # A field with a title is labelled by it; the contract's author wrote the key.
+    titled = [NodeRole(path="subject", label="Who is profiled")]
+
+    def read(about: str):
+        aq = AnnotationQuery(db, iid).scope(None).runs([r])
+        source = AnnotationGraphSource(query=aq, projections=[Projection(
+            path="document.profiles[*]", about=about, nodes=titled,
+            properties=[ForwardPropertySpec(field="position")],
+        )])
+        return asyncio.run(collect_graph(
+            db, iid, source, top_n_nodes=None, top_n_edges=None,
+        ))
+
+    stream._warn_about_names_no_role.cache_clear()
+    with caplog.at_level("WARNING", logger=stream.__name__):
+        result = read("subject")
+    ada = next(n for n in result.nodes if n.name == "Ada")
+    assert ada.properties.get("position") == "Minister"
+    assert not caplog.records
+
+    with caplog.at_level("WARNING", logger=stream.__name__):
+        read("holder")
+        read("holder")
+    assert [rec.getMessage() for rec in caplog.records] == [
+        "projection 'document.profiles[*]': about='holder' names none of its roles "
+        "(Who is profiled); its rows describe nothing"
+    ]
+
+
 def test_run_schema_maps_before_any_annotation_lands(db):
     """A run's schemas are declared on the run, so its graph resolves them with
     no annotations yet. Discovering them from annotation rows alone reported a

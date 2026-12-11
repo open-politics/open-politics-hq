@@ -408,6 +408,12 @@ class AnnotationGraphSource:
             # annotation, and the graph simply had no evidence in it.
             logger.warning("projection %r has no node roles; skipped", proj.path)
             return
+        if proj.about and proj.about not in ("self", "between") and not any(
+            _answers_to(role, proj.about) for role in roles
+        ):
+            _warn_about_names_no_role(
+                proj.path, proj.about, tuple(r.label or r.path for r in roles),
+            )
 
         # **Windowed by annotation, not by exploded row.** Each window first
         # takes the next ``chunk_size`` annotations off the index — plain
@@ -1117,7 +1123,7 @@ class AnnotationGraphSource:
         subject_vals: list[tuple[str, str]] = []
 
         for role, vals in per_role:
-            is_subject = (role.label or role.path or "").strip().lower() == subject
+            is_subject = _answers_to(role, subject)
             if is_subject:
                 subject_vals = vals
             for pname, ptype in vals:
@@ -1128,15 +1134,15 @@ class AnnotationGraphSource:
                 ))
 
         if not subject_vals:
-            logger.warning(
-                "projection %r: about=%r matches no role; row described nothing",
-                proj.path, proj.about,
-            )
+            # The row names nobody to describe. Roles with no value are left
+            # out of ``per_role``, so this is a blank in one row far more often
+            # than a contract that names no such role; that case is said once,
+            # in ``_project``.
             return atoms
 
         if proj.predicate:
             for role, vals in per_role:
-                if (role.label or role.path or "").strip().lower() == subject:
+                if _answers_to(role, subject):
                     continue
                 for s_name, s_type in subject_vals:
                     for o_name, o_type in vals:
@@ -1222,6 +1228,24 @@ class AnnotationGraphSource:
 
 
 # ─── Role and predicate accessors ───────────────────────────────────────────
+
+
+def _answers_to(role: NodeRole, about: str) -> bool:
+    """Whether a projection's ``about`` names this role: by its label, or by the
+    field it reads. A field with a title is labelled by the title, while the
+    contract's author wrote the key."""
+    names = {(role.label or "").strip().lower(), role.path.removesuffix("[*]").strip().lower()}
+    return about.strip().lower() in names - {""}
+
+
+@functools.lru_cache(maxsize=1024)
+def _warn_about_names_no_role(path: str, about: str, roles: tuple[str, ...]) -> None:
+    """Said once a process: this is the contract's mistake, the same for every
+    row and every read. A row that merely names no subject is not one."""
+    logger.warning(
+        "projection %r: about=%r names none of its roles (%s); its rows describe nothing",
+        path, about, ", ".join(roles) or "none",
+    )
 
 
 def _sql_lit(s: str) -> str:
