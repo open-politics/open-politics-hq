@@ -6,11 +6,15 @@ Covers the load-bearing new logic without touching the LLM engine:
   * the coverage anti-join skips pairs this run has already done,
   * ``extend_run`` grows a run **in place** (no child) and re-pends it,
   * ``reconcile`` hands back an orphaned RUNNING run, re-dispatches a quiet
-    PENDING one (one-offs included), re-pends a live run with new content.
+    PENDING one (one-offs included), re-pends a live run with new content,
+    and tries a FAILED one again only when someone asks,
+  * ``read_with`` moves a run onto another model and keeps the one it
+    replaces; the worker's cursor writes leave that change standing.
 """
 from __future__ import annotations
 
 import json as _json
+import uuid
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -400,3 +404,191 @@ def test_an_asset_that_yields_nothing_is_swept_once_per_change_of_scope(db):
     # A pass that swept it and finished: the scope is remembered as is.
     _finish_pass(db, run)
     assert reconcile(db, run, held=False) is None, "unread, but the scope has not moved since"
+
+
+def test_reconcile_tries_a_failed_run_again_only_when_asked(db):
+    """A failure stays said until a person has dealt with its cause — the
+    heartbeat never retries it; Continue, and a change of model, do."""
+    from app.api.modules.annotation.tasks.reconcile import reconcile
+
+    uid = _user(db, "rec_failed")
+    iid = _infospace(db, uid, "rec_failed")
+    run = _run_in(db, iid, uid, RunStatus.FAILED, quiet_minutes=30, live=True)
+    run.error_message = "Provider initialization failed"
+
+    assert reconcile(db, run, held=False) is None
+    assert reconcile(db, run, held=False, force=True) == "restarted"
+    assert run.status == RunStatus.PENDING and run.error_message is None
+
+
+# ─── The model a run reads with ──────────────────────────────────────────────
+
+
+@pytest.fixture
+def resolved(monkeypatch):
+    """Every pin resolves; what ``resolve`` was asked is kept."""
+    import app.api.modules.foundation_service_providers as fsp
+
+    calls = []
+    monkeypatch.setattr(fsp, "resolve", lambda *a, **kw: calls.append((a, kw)))
+    return calls
+
+
+def _pinned_run(db, suffix: str, config: dict) -> AnnotationRun:
+    uid = _user(db, suffix)
+    run = _run_in(db, _infospace(db, uid, suffix), uid, RunStatus.COMPLETED_WITH_ERRORS, live=True)
+    run.configuration = config
+    db.flush()
+    return run
+
+
+def test_read_with_keeps_the_model_it_replaces(db, resolved):
+    """The endpoint serves another model now: the run moves onto it, and what
+    read its earlier annotations stays said."""
+    from app.api.modules.annotation.plan import pinned, read_with
+
+    # Pinned under the keys older runs were saved with, holding a key of its own.
+    run = _pinned_run(db, "model_change", {
+        "ai_provider": "llamacpp", "ai_model": "old.gguf", WATERMARK_KEY: 7, "api_keys": {"llamacpp": "k"},
+    })
+
+    assert read_with(db, run, "llamacpp", "new.gguf", user_id=run.user_id) is True
+    assert run.configuration == {
+        "provider": "llamacpp", "model": "new.gguf", WATERMARK_KEY: 7, "api_keys": {"llamacpp": "k"},
+    }, "one pin, under one spelling — the cursor and the keys are not the model's to move"
+    (args, kw), = resolved
+    assert args == ("language", "llamacpp", "new.gguf") and kw["runtime_key"] == "k", \
+        "resolved before it is written, on the run's own key"
+    (reading,) = run.trail
+    assert (reading["provider"], reading["model"], reading["by"]) == ("llamacpp", "old.gguf", run.user_id)
+    assert reading["until"]
+
+    assert read_with(db, run, "llamacpp", "new.gguf", user_id=run.user_id) is False, "the same pin is no change"
+    assert len(run.trail) == 1
+
+    # Unpinned, it follows the saved selection again.
+    assert read_with(db, run, None, None, user_id=run.user_id) is True
+    assert pinned(run.configuration) == (None, None)
+    assert [r["model"] for r in run.trail] == ["old.gguf", "new.gguf"]
+
+
+def test_read_with_refuses_a_pin_that_does_not_resolve(db, monkeypatch):
+    """Checked before anything is written: a run is never left pinned to an
+    endpoint that does not resolve."""
+    import app.api.modules.foundation_service_providers as fsp
+    from app.api.modules.annotation.plan import pinned, read_with
+    from app.api.modules.foundation_service_providers import ProviderError
+
+    def refuse(*a, **kw):
+        raise ProviderError("Unknown language provider: nowhere")
+
+    monkeypatch.setattr(fsp, "resolve", refuse)
+    run = _pinned_run(db, "model_refused", {"provider": "llamacpp", "model": "old.gguf"})
+
+    with pytest.raises(ProviderError):
+        read_with(db, run, "nowhere", "m", user_id=run.user_id)
+    assert pinned(run.configuration) == ("llamacpp", "old.gguf") and run.trail == []
+
+
+def test_a_trial_reads_with_its_runs_model_wherever_that_has_moved(db, resolved):
+    """A trial copied its run's configuration when it was opened; the pin in
+    that copy is not what it reads with."""
+    from app.api.modules.annotation.plan import language_for, read_with
+
+    run = _pinned_run(db, "model_trial", {"provider": "llamacpp", "model": "old.gguf"})
+    trial = AnnotationRun(name="trial", infospace_id=run.infospace_id, user_id=run.user_id,
+                          trial_of=run.id, configuration=dict(run.configuration))
+    db.add(trial)
+    db.flush()
+
+    read_with(db, run, "llamacpp", "new.gguf", user_id=run.user_id)
+    resolved.clear()
+    language_for(db, trial)
+    (args, _), = resolved
+    assert args == ("language", "llamacpp", "new.gguf")
+
+
+def test_a_cursor_write_keeps_what_changed_on_the_run_meanwhile(db):
+    """A worker holds the run as it loaded it when the batch began. Writing a
+    cursor back from that copy undid whatever was changed during the batch."""
+    from app.api.modules.annotation.tasks.annotate import SCOPE_SIG_KEY, _finish_pass
+
+    uid = _user(db, "cursor_merge")
+    iid = _infospace(db, uid, "cursor_merge")
+    watched = _bundle(db, iid, uid, "watched")
+    run = _run_in(db, iid, uid, RunStatus.RUNNING, live=True, source_bundle_id=watched)
+    run.configuration = {"model": "old.gguf", WATERMARK_KEY: 1}
+    db.flush()
+
+    # Changed behind the worker's back: its copy still says the old model.
+    db.execute(
+        text("UPDATE annotationrun SET configuration = CAST(:c AS json) WHERE id = :id"),
+        {"c": _json.dumps({"model": "new.gguf", WATERMARK_KEY: 1}), "id": run.id},
+    )
+    assert run.configuration["model"] == "old.gguf"
+
+    _finish_pass(db, run)
+    assert run.configuration["model"] == "new.gguf" and SCOPE_SIG_KEY in run.configuration
+
+
+def test_a_runs_configuration_is_locked_without_waiting_on_its_annotations(infospace_factory, user_id):
+    """Every annotation being written holds KEY SHARE on its run, through the
+    foreign key. The configuration is locked the way its own write locks it,
+    which waits for none of them — FOR UPDATE would, and a change of model
+    would hang behind a batch."""
+    from sqlalchemy.exc import OperationalError
+
+    from app.api.modules.annotation.plan import locked
+    from app.core.db import engine
+
+    iid = infospace_factory(f"Run lock {uuid.uuid4().hex[:6]}", user_id)
+    with Session(engine) as s:
+        run = AnnotationRun(name="busy", infospace_id=iid, user_id=user_id, configuration={"model": "m"})
+        s.add(run)
+        s.commit()
+        mine = {"id": run.id}
+
+    with engine.connect() as writing, engine.connect() as other, Session(engine) as s:
+        writing.execute(text("SELECT 1 FROM annotationrun WHERE id = :id FOR KEY SHARE"), mine)
+        s.execute(text("SET LOCAL lock_timeout = '2s'"))
+        assert locked(s, s.get(AnnotationRun, mine["id"])) == {"model": "m"}
+        with pytest.raises(OperationalError):  # and it is a lock: the next writer waits
+            other.execute(text("SELECT 1 FROM annotationrun WHERE id = :id FOR NO KEY UPDATE NOWAIT"), mine)
+
+
+def test_changing_the_model_gets_a_failed_run_moving(client, headers, infospace_factory, user_id, monkeypatch):
+    """``PUT /runs/{id}/model``, the way a run stuck on a model its endpoint no
+    longer serves is reached: the pin moves, what it replaces is on the trail,
+    and the run is back in the queue."""
+    import app.api.modules.foundation_service_providers as fsp
+    import app.core.events as events
+    from app.core.config import settings
+    from app.core.db import engine
+
+    asked = []
+    monkeypatch.setattr(events, "emit", lambda name, payload: asked.append(name))
+    iid = infospace_factory(f"Run model {uuid.uuid4().hex[:6]}", user_id)
+    with Session(engine) as s:
+        run = AnnotationRun(
+            name="stuck", infospace_id=iid, user_id=user_id, status=RunStatus.FAILED, live=True,
+            error_message="Provider initialization failed",
+            configuration={"provider": "llamacpp", "model": "old.gguf"},
+        )
+        s.add(run)
+        s.commit()
+        url = f"{settings.API_V1_STR}/infospaces/{iid}/runs/{run.id}/model"
+
+    assert client.put(url, headers=headers, json={"model": "m"}).status_code == 422, "a model names its endpoint"
+    refused = client.put(url, headers=headers, json={"provider": "nowhere", "model": "m"})
+    assert refused.status_code == 400 and "nowhere" in refused.json()["detail"]
+    assert asked == []
+
+    monkeypatch.setattr(fsp, "resolve", lambda *a, **kw: None)
+    r = client.put(url, headers=headers, json={"provider": "llamacpp", "model": "new.gguf"})
+    assert r.status_code == 200, r.text
+    moved = r.json()
+    assert moved["verdict"] == "restarted" and asked == ["annotation_run.created"]
+    assert moved["run"]["status"] == "pending" and moved["run"]["error_message"] is None
+    assert moved["run"]["configuration"] == {"provider": "llamacpp", "model": "new.gguf"}
+    (reading,) = moved["run"]["trail"]
+    assert (reading["provider"], reading["model"], reading["by"]) == ("llamacpp", "old.gguf", user_id)

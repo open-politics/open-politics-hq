@@ -21,7 +21,9 @@ is idempotent (the claim, the streaming delta and the pair-level skip), so one
 that was not needed costs a check query.
 
 The same function answers ``POST /runs/{id}/action/continue``, without the
-quiet period: someone asked.
+quiet period: someone asked. And only when someone asks is a FAILED run tried
+again — its failure stays said until a person has dealt with the cause (a model
+the endpoint no longer serves: ``PUT /runs/{id}/model`` changes it and asks).
 """
 
 import logging
@@ -45,7 +47,16 @@ QUIET_AFTER = timedelta(minutes=2)
 
 _CAUGHT_UP = [RunStatus.COMPLETED, RunStatus.COMPLETED_WITH_ERRORS]
 
-Verdict = Literal["reclaimed", "dispatched", "repended"]
+Verdict = Literal["reclaimed", "dispatched", "repended", "restarted"]
+
+
+def _repend(run: AnnotationRun, now: datetime) -> None:
+    """Back to PENDING for a fresh pass over whatever is unread."""
+    run.status = RunStatus.PENDING
+    run.completed_at = None
+    run.progress_total = None
+    run.progress_current = 0
+    run.updated_at = now
 
 
 def reconcile(
@@ -54,8 +65,9 @@ def reconcile(
     """What *run* needs to keep moving, applied to the session (the caller
     commits, then emits ``annotation_run.created`` for any verdict).
 
-    ``held``: a worker holds the run's lease right now. ``force``: skip the
-    quiet period. None means the run needs nothing — it is moving, or done.
+    ``held``: a worker holds the run's lease right now. ``force``: someone
+    asked — skip the quiet period, and try a failed run again. None means the
+    run needs nothing — it is moving, or done.
     """
     from app.api.modules.annotation.tasks.annotate import (
         SCOPE_SIG_KEY, WATERMARK_KEY, _delta_query, _scope_signature, _stragglers_query,
@@ -95,13 +107,15 @@ def reconcile(
             behind = _stragglers_query(session, run, 0, watermark, limit=1)
             if behind is None or session.exec(behind).first() is None:
                 return None
-        run.status = RunStatus.PENDING
-        run.completed_at = None
-        run.progress_total = None
-        run.progress_current = 0
-        run.updated_at = now
+        _repend(run, now)
         session.add(run)
         return "repended"
+
+    if force and run.status == RunStatus.FAILED:
+        _repend(run, now)
+        run.error_message = None
+        session.add(run)
+        return "restarted"
 
     return None
 

@@ -35,7 +35,7 @@ from app.models import (
 )
 from app.api.modules.foundation_service_providers import StorageProvider
 from app.core.config import AppSettings
-from app.schemas import AssetRead, SourceRead, InfospaceCreate, InfospaceRead
+from app.schemas import AssetRead, SourceRead, InfospaceCreate, InfospaceRead, RunReading
 
 from app.api.modules.annotation.services.annotation_service import AnnotationService
 from app.api.modules.content.services.dataset_service import DatasetService
@@ -2203,6 +2203,12 @@ class PackageImporter:
             trigger_context=run_data.get("trigger_context") or {},
             follow_on_version_change=bool(run_data.get("follow_on_version_change", False)),
             live=False,
+            # Which models read the run, and until when, travels with what they
+            # read. Who moved it on does not: that id names a user over there.
+            trail=[
+                RunReading.model_validate({**reading, "by": None}).model_dump(mode="json")
+                for reading in run_data.get("trail") or []
+            ],
             target_schemas=local_target_schemas,
             created_at=created_at,
             started_at=started_at,

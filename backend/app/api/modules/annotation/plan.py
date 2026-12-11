@@ -3,6 +3,8 @@
 .. code-block:: text
 
     language_for(session, run)                  the model the run reads with
+    read_with(session, run, provider, model)    the one way that model changes
+    locked(session, run)                        its configuration, to write to
     prepare(session, run, schema, language)  →  SchemaPlan
         the contract at the run's revision · validate the shape · simplify for
         the endpoint · resolve the run's canon bindings · the output models ·
@@ -24,7 +26,8 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from datetime import datetime, timezone
+from typing import Any, Mapping, Optional
 
 from pydantic import BaseModel
 from sqlmodel import Session
@@ -75,6 +78,53 @@ class SchemaPlan:
     warnings: tuple[str, ...] = ()
 
 
+#: Every key a run has been saved pinning its endpoint and its model under.
+_PROVIDER_KEYS = ("provider", "ai_provider")
+_MODEL_KEYS = ("model", "ai_model", "model_name")
+
+
+def pinned(cfg: Mapping[str, Any]) -> tuple[Optional[str], Optional[str]]:
+    """The endpoint and the model a run's configuration pins — None for what
+    it leaves to the saved selection."""
+    return (
+        next((cfg[k] for k in _PROVIDER_KEYS if cfg.get(k)), None),
+        next((cfg[k] for k in _MODEL_KEYS if cfg.get(k)), None),
+    )
+
+
+def _language(session: Session, run: AnnotationRun, cfg: Mapping[str, Any]):
+    from app.api.modules.foundation_service_providers import resolve
+
+    provider_key, model = pinned(cfg)
+    keys = cfg.get("api_keys") or {}
+    return resolve(
+        "language", provider_key, model,
+        infospace_id=run.infospace_id,
+        context="annotation",
+        runtime_key=keys.get(provider_key) if provider_key else None,
+        session=session,
+    )
+
+
+def locked(session: Session, run: AnnotationRun) -> dict[str, Any]:
+    """The run's configuration as it stands, locked until the caller commits.
+
+    The column is shared. People change what a run reads with (``read_with``);
+    its worker moves its cursors in the same column (``tasks.annotate``), from
+    the run as it loaded it when the batch began, minutes ago. Written back as
+    loaded, either undoes the other. Read again under the row's lock, each
+    writes what is its own and leaves the rest as it was found. ``trail`` is
+    read with it: it is the pin's past.
+    """
+    # Flushed first: a refresh drops what the session has not yet written.
+    # NO KEY UPDATE is the lock the write itself takes, taken one statement
+    # early. FOR UPDATE would also wait on every annotation being written for
+    # the run: their foreign key holds KEY SHARE on this row.
+    session.flush()
+    session.refresh(run, attribute_names=["configuration", "trail"], with_for_update={"key_share": True})
+    return dict(run.configuration or {})
+
+
 def language_for(session: Session, run: AnnotationRun):
     """The language model *run* reads with.
 
@@ -84,21 +134,57 @@ def language_for(session: Session, run: AnnotationRun):
     which is where it usually lives. Read the model back off the result
     (``.model``, ``.provider_key``), never off the run's configuration: for a
     run that pins nothing, that is the only place the chosen model is said.
-    """
-    from app.api.modules.foundation_service_providers import resolve
 
-    cfg = run.configuration or {}
-    # Under every key runs have been saved with.
-    provider_key = cfg.get("provider") or cfg.get("ai_provider")
-    model = cfg.get("model") or cfg.get("ai_model") or cfg.get("model_name")
-    keys = cfg.get("api_keys") or {}
-    return resolve(
-        "language", provider_key, model,
-        infospace_id=run.infospace_id,
-        context="annotation",
-        runtime_key=keys.get(provider_key) if provider_key else None,
-        session=session,
-    )
+    A trial reads with its run's model, wherever that has moved since the
+    trial was opened.
+    """
+    if run.trial_of is not None:
+        run = session.get(AnnotationRun, run.trial_of)
+    return _language(session, run, run.configuration or {})
+
+
+def read_with(
+    session: Session,
+    run: AnnotationRun,
+    provider_key: Optional[str],
+    model: Optional[str],
+    *,
+    user_id: int,
+) -> bool:
+    """The one way the model a run reads with changes: from its next batch on,
+    *run* reads with *provider_key* and *model* — or, given neither, with the
+    saved selection again. It reads on the credentials the run already has:
+    the keys it was created with, then the owner's, then the deployment's.
+
+    The reading it replaces goes onto ``run.trail``, so what read the run's
+    earlier annotations stays said. The same pin again is no change and leaves
+    no entry. Returns whether the pin changed; the caller commits.
+
+    What the old model failed on is not read again by this: retrying failures
+    is its own act.
+
+    Raises ``ProviderError``, before anything is written, when the new pin
+    does not resolve — an unknown or blocked endpoint, no credentials for it.
+    Whether the endpoint serves that model is not asked: that is known only
+    by reading with it.
+    """
+    cfg = locked(session, run)
+    was, now = pinned(cfg), (provider_key or None, model or None)
+    if now == was:
+        return False
+
+    for key in (*_PROVIDER_KEYS, *_MODEL_KEYS):
+        cfg.pop(key, None)
+    cfg.update({k: v for k, v in zip(("provider", "model"), now) if v})
+    _language(session, run, cfg)
+
+    run.configuration = cfg
+    run.trail = [*(run.trail or []), {
+        "provider": was[0], "model": was[1],
+        "until": datetime.now(timezone.utc).isoformat(), "by": user_id,
+    }]
+    session.add(run)
+    return True
 
 
 def prepare(

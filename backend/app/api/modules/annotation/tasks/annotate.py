@@ -25,7 +25,7 @@ from app.core.task_utils import run_async_in_celery
 from app.core.tasks import TaskContext, cached_resolve, task
 from app.api.modules.foundation_service_providers import GenerationOptions
 from app.core.config import settings
-from app.api.modules.annotation.plan import SchemaPlan, SchemaUnusable, language_for, prepare
+from app.api.modules.annotation.plan import SchemaPlan, SchemaUnusable, language_for, locked, prepare
 from app.api.modules.annotation.schema_map import infer_shape
 from app.api.modules.annotation.ledger import run_scope_clause
 from app.api.modules.content.types import get_content_type_registry
@@ -2360,9 +2360,10 @@ def _scope_signature(session: Session, run: AnnotationRun) -> Optional[list[int]
 def _finish_pass(session: Session, run: AnnotationRun) -> None:
     """A pass read everything in scope, above the watermark and behind it:
     the sweep starts over next pass, and the scope it read is remembered."""
-    cfg = dict(run.configuration or {})
+    signature = _scope_signature(session, run)
+    cfg = locked(session, run)
     cfg[SWEEP_KEY] = 0
-    cfg[SCOPE_SIG_KEY] = _scope_signature(session, run)
+    cfg[SCOPE_SIG_KEY] = signature
     run.configuration = cfg
     session.add(run)
 
@@ -2711,7 +2712,7 @@ async def _process_annotation_run_async(
             # id we attempted, then report "more" if the streaming delta still
             # has work: the wrapper hands the run back to PENDING for the
             # self-chain, and does not emit completion.
-            cfg = dict(run.configuration or {})
+            cfg = locked(session, run)
             if sweeping:
                 # Behind the watermark: the sweep's cursor moves, the watermark stays.
                 cfg[SWEEP_KEY] = max(int(cfg.get(SWEEP_KEY, 0) or 0), batch_watermark)
@@ -2784,11 +2785,12 @@ async def _process_annotation_run_async(
             # trickle would throw away the O(new) streaming. So throttle it for
             # live runs: dashboards lag by at most the window.
             try:
-                cfg2 = dict(run.configuration or {})
-                last_agg = float(cfg2.get("_aggregates_at", 0) or 0)
+                last_agg = float((run.configuration or {}).get("_aggregates_at", 0) or 0)
                 if not run.live or (time.time() - last_agg) >= LIVE_AGGREGATE_THROTTLE_SECONDS:
                     from app.api.modules.annotation.services.annotation_service import AnnotationService
                     AnnotationService(session=session).compute_run_aggregates(run_id=run.id)
+                    # Taken after the recompute, which can run for a while.
+                    cfg2 = locked(session, run)
                     cfg2["_aggregates_at"] = time.time()
                     run.configuration = cfg2
                     session.add(run)

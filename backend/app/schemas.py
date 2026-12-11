@@ -47,7 +47,7 @@ from typing import Any, Dict, List, Optional, Literal, Union, Set
 from dataclasses import dataclass
 
 from sqlmodel import SQLModel, Field
-from pydantic import BaseModel, computed_field, ConfigDict, field_validator
+from pydantic import BaseModel, computed_field, ConfigDict, field_validator, model_validator
 
 from app.api.modules.annotation.schema_map import (
     SchemaMap,
@@ -569,6 +569,29 @@ class AnnotationRunUpdate(SQLModel):
     live: Optional[bool] = None  # Toggle watching on/off for an existing run
     canon_ids: Optional[List[int]] = None  # Re-declare the run's canon frame
 
+class RunReading(SQLModel):
+    """A model a run read with before the one it reads with now
+    (`annotation.plan.read_with`)."""
+    provider: Optional[str] = None  # None: the run followed the saved selection
+    model: Optional[str] = None
+    until: datetime
+    by: Optional[int] = None  # who moved the run on from it
+
+
+class RunModel(SQLModel):
+    """The model a run is to read with. Left empty, the run follows the saved
+    selection for annotation."""
+    provider: Optional[str] = None
+    model: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _a_model_names_its_endpoint(self) -> "RunModel":
+        # A model name alone is not unique across endpoints.
+        if self.model and not self.provider:
+            raise ValueError("A model is pinned together with its provider.")
+        return self
+
+
 class AnnotationRunRead(AnnotationRunBase):
     id: int
     uuid: str
@@ -600,6 +623,9 @@ class AnnotationRunRead(AnnotationRunBase):
     # ═══ PROGRESS ═══
     progress_total: Optional[int] = None
     progress_current: Optional[int] = None
+    # Earlier readings, oldest first. The model in effect is the pin in
+    # `configuration`; it began where the last of these ended.
+    trail: List[RunReading] = []
 
 
 class AnnotationRunsOut(SQLModel):
@@ -635,8 +661,9 @@ class RunLedgerAssets(SQLModel):
 class RunContinued(SQLModel):
     """What asking a run to continue did (`annotation.tasks.reconcile`):
     handed back from a worker that died, dispatched again, re-pended for new
-    content — or nothing, because it is already moving or has nothing left."""
-    verdict: Optional[Literal["reclaimed", "dispatched", "repended"]] = None
+    content, tried again after it failed — or nothing, because it is already
+    moving or has nothing left."""
+    verdict: Optional[Literal["reclaimed", "dispatched", "repended", "restarted"]] = None
     run: AnnotationRunRead
 
 class RunSchemaState(SQLModel):

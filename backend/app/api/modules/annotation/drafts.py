@@ -20,9 +20,10 @@ place and drops what was read under it.
 reads the assets it is handed through them — claimed, leased, reconciled and
 reported by the engine like any run, and graphed by the network panel like any
 run. Because its reads are its own, nothing scoped to the run or to the schema
-sees them: no exclusion clause anywhere. It copies the run's reading (model,
-flags, canon for the type vocabulary) and none of its consequences — not live,
-not resolving into the canon, no resolver.
+sees them: no exclusion clause anywhere. It copies the run's reading (flags,
+canon for the type vocabulary) and reads with the run's model, wherever that
+moves (``plan.language_for``) — and takes none of the run's consequences: not
+live, not resolving into the canon, no resolver.
 
 Adopting pins the schema's other runs to what they read, revises the schema
 from the draft, and makes this run read the head. The trial's reads become the

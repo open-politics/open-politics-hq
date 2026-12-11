@@ -170,6 +170,11 @@ class AnnotationRun(SQLModel, table=True):
     # before it is adopted. One per run, gone with it, hidden from every list.
     trial_of: Optional[int] = Field(default=None, sa_column=Column(
         "trial_of", Integer, ForeignKey("annotationrun.id", ondelete="CASCADE"), nullable=True))
+    # Every model the run read with before the one it reads with now, oldest
+    # first: ``{provider, model, until, by}`` (``plan.read_with``). The one in
+    # effect is the pin in ``configuration``; this only ever holds the past.
+    trail: List[Dict[str, Any]] = Field(default_factory=list, sa_column=Column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")))
 
     infospace: Optional[Infospace] = Relationship(back_populates="runs")
     user: Optional[User] = Relationship(back_populates="runs")

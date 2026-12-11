@@ -29,6 +29,7 @@ from app.schemas import (
     RunLedgerSummary,
     RunLedgerAssets,
     RunContinued,
+    RunModel,
     Message,
     PackageRead,
     CreatePackageFromRunRequest,
@@ -313,6 +314,22 @@ def list_run_assets(
                          package=access.scope)
 
 
+def _continued(session, run: AnnotationRun) -> RunContinued:
+    """Get *run* moving now — the reconciler's own ``reconcile``, without the
+    quiet period — committing whatever else the session holds for it, and say
+    what that did."""
+    from app.api.modules.annotation.tasks.reconcile import reconcile
+    from app.core.events import emit
+    from app.core.redis_lock import run_is_held
+
+    verdict = reconcile(session, run, held=run_is_held(run.id), force=True)
+    session.commit()
+    session.refresh(run)
+    if verdict is not None:
+        emit("annotation_run.created", {"infospace_id": run.infospace_id})
+    return RunContinued(verdict=verdict, run=run_reads(session, [run], include_counts=True)[0])
+
+
 @router.post("/{run_id}/action/continue", response_model=RunContinued)
 def continue_run(
     *,
@@ -321,19 +338,38 @@ def continue_run(
     session: SessionDep,
 ) -> Any:
     """Get the run moving now, rather than at the reconciler's next pass: the
-    same ``reconcile`` it runs, without the quiet period. Idempotent — a run a
-    worker is on, or one with nothing left, comes back with no verdict."""
-    from app.api.modules.annotation.tasks.reconcile import reconcile
-    from app.core.events import emit
-    from app.core.redis_lock import run_is_held
+    same ``reconcile`` it runs, without the quiet period, and a run that failed
+    is tried again. Idempotent — a run a worker is on, or one with nothing
+    left, comes back with no verdict."""
+    return _continued(session, _readable_run(session, access, run_id))
+
+
+@router.put("/{run_id}/model", response_model=RunContinued)
+def set_run_model(
+    *,
+    access: Access = Requires(Capability.COMPUTE, scope=None),
+    run_id: int,
+    body: RunModel,
+    session: SessionDep,
+) -> Any:
+    """Read with another model from the run's next batch on, and get the run
+    moving (``annotation.plan.read_with``, then what continue does). The model
+    it replaces goes onto the run's ``trail``. An empty body unpins the run: it
+    follows the saved selection for annotation again.
+
+    What the old model failed on is left for ``retry_failures``."""
+    from app.api.modules.annotation.plan import read_with
+    from app.api.modules.foundation_service_providers import ProviderError
 
     run = _readable_run(session, access, run_id)
-    verdict = reconcile(session, run, held=run_is_held(run_id), force=True)
-    if verdict is not None:
-        session.commit()
-        session.refresh(run)
-        emit("annotation_run.created", {"infospace_id": run.infospace_id})
-    return RunContinued(verdict=verdict, run=run_reads(session, [run], include_counts=True)[0])
+    if run.trial_of is not None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "A trial reads with the model of the run it tries drafts for")
+    try:
+        read_with(session, run, body.provider, body.model, user_id=access.user_id)
+    except ProviderError as e:
+        session.rollback()
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from e
+    return _continued(session, run)
 
 
 @router.patch("/{run_id}", response_model=AnnotationRunRead)
