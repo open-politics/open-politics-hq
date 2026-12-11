@@ -46,24 +46,34 @@ def run_scope(run: AnnotationRun) -> tuple[set[int], list[int]]:
     return roots, list(cfg.get("target_asset_ids") or [])
 
 
-def run_scope_clause(session: Session, run: AnnotationRun):
+# Asset ids travel as one array parameter, never an IN list: psycopg binds each
+# IN value as its own parameter and the protocol caps a statement at 65,535.
+_NAMED = "asset.id = ANY(CAST(:scope_aids AS int[]))"
+# A named row or page stands for its document.
+_NAMED_ROOTS = (
+    "asset.id = ANY(ARRAY(SELECT coalesce(part.parent_asset_id, part.id) FROM asset part"
+    " WHERE part.id = ANY(CAST(:scope_aids AS int[]))))"
+)
+
+
+def run_scope_clause(session: Session, run: AnnotationRun, *, roots: bool = False):
     """SQL predicate selecting the assets in a run's scope, or None if unscoped.
 
     Each bundle of the scope resolves to its **subtree** (folders are bundles;
-    ``bundle_ids`` is direct membership).
+    ``bundle_ids`` is direct membership). The assets named outright are matched
+    as themselves, which is what a run reads; with ``roots``, as the documents
+    they belong to, which is what a run is counted in.
     """
-    roots, asset_ids = run_scope(run)
+    bundles, asset_ids = run_scope(run)
     clauses = []
 
-    if roots:
+    if bundles:
         from app.api.modules.content.tree import subtree_ids
-        bids = list(subtree_ids(session, roots))
+        bids = list(subtree_ids(session, bundles))
         clauses.append(text("asset.bundle_ids && CAST(:scope_bids AS int[])").bindparams(scope_bids=bids))
 
     if asset_ids:
-        # One array parameter, not an IN list: psycopg binds each IN value as its
-        # own parameter and the protocol caps a statement at 65,535 of them.
-        clauses.append(text("asset.id = ANY(CAST(:scope_aids AS int[]))").bindparams(scope_aids=asset_ids))
+        clauses.append(text(_NAMED_ROOTS if roots else _NAMED).bindparams(scope_aids=asset_ids))
 
     if not clauses:
         return None
@@ -102,7 +112,11 @@ def in_scope_counts(session: Session, runs: list[AnnotationRun]) -> dict[int, in
                   AND asset.parent_asset_id IS NULL
                   AND (
                     asset.bundle_ids && ARRAY(SELECT bid FROM tree WHERE tree.run_id = r.run_id)
-                    OR asset.id = ANY(ARRAY(SELECT aid FROM named WHERE named.run_id = r.run_id))
+                    OR asset.id = ANY(ARRAY(
+                        SELECT coalesce(part.parent_asset_id, part.id)
+                        FROM named JOIN asset part ON part.id = named.aid
+                        WHERE named.run_id = r.run_id
+                    ))
                   )
             )
             FROM unnest(CAST(:runs AS int[]), CAST(:infospaces AS int[])) AS r(run_id, infospace_id)
@@ -144,7 +158,7 @@ def _visible(package: Any) -> list:
     bids = list(package.bundle_ids or ())
     clauses = []
     if ids:
-        clauses.append(Asset.id.in_(ids))
+        clauses.append(text("asset.id = ANY(CAST(:visible_aids AS int[]))").bindparams(visible_aids=ids))
     if bids:
         clauses.append(text("asset.bundle_ids && CAST(:visible_bids AS int[])").bindparams(visible_bids=bids))
     return [or_(*clauses)] if clauses else [Asset.id.in_([])]
@@ -156,15 +170,9 @@ def _root_filters(session: Session, run: AnnotationRun, package: Any = None) -> 
 
     A run named rows or pages outright (``target_asset_ids`` of CSV rows, PDF
     pages) reads their documents: those count as its roots."""
-    scope = run_scope_clause(session, run)
+    scope = run_scope_clause(session, run, roots=True)
     if scope is None:
         return None
-    named = (run.configuration or {}).get("target_asset_ids") or []
-    if named:
-        parents = session.exec(
-            select(func.coalesce(Asset.parent_asset_id, Asset.id)).where(Asset.id.in_(list(named)))
-        ).all()
-        scope = or_(scope, Asset.id.in_(list({int(p) for p in parents})))
     return [scope, Asset.infospace_id == run.infospace_id, Asset.parent_asset_id.is_(None), *_visible(package)]
 
 

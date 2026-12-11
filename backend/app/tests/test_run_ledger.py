@@ -45,10 +45,8 @@ def test_counts_agree_with_summary_across_scope_shapes(db):
     _asset(db, iid, uid, "o", [other])
     loose = _asset(db, iid, uid, "loose", [9999])
     # A part (CSV row, PDF page) is counted through its root, never itself.
-    db.execute(
-        text("UPDATE asset SET parent_asset_id = :p WHERE id = :c"),
-        {"p": top, "c": _asset(db, iid, uid, "row", [parent])},
-    )
+    row = _asset(db, iid, uid, "row", [parent])
+    db.execute(text("UPDATE asset SET parent_asset_id = :p WHERE id = :c"), {"p": top, "c": row})
 
     runs = {
         "subtree": _run(db, iid, uid, "subtree", source_bundle_id=parent),
@@ -57,6 +55,7 @@ def test_counts_agree_with_summary_across_scope_shapes(db):
         "one_off": _run(db, iid, uid, "one_off", configuration={"target_bundle_id": other}),
         "union": _run(db, iid, uid, "union", source_bundle_id=other, configuration={"target_asset_ids": [loose, both]}),
         "explicit": _run(db, iid, uid, "explicit", configuration={"target_asset_ids": [top, loose]}),
+        "parts": _run(db, iid, uid, "parts", configuration={"target_asset_ids": [row, loose]}),
         "empty": _run(db, iid, uid, "empty", source_bundle_id=empty),
         "unscoped": _run(db, iid, uid, "unscoped"),
     }
@@ -70,6 +69,7 @@ def test_counts_agree_with_summary_across_scope_shapes(db):
         "one_off": 2,       # both, o
         "union": 3,         # both, o, loose
         "explicit": 2,
+        "parts": 2,         # the row's document, and loose
         "empty": 0,         # scoped, just nothing there yet
         "unscoped": None,   # no scope of its own
     }

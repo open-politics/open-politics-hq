@@ -51,3 +51,23 @@ def test_a_run_that_named_rows_reads_their_documents(db):
     s = ledger.summary(db, w.run)
     # The row's document is in scope — not zero, as it was when only roots named outright counted.
     assert s.in_scope == 1 and s.queued == 1
+
+
+def test_a_scope_naming_more_assets_than_a_statement_has_parameters(db):
+    # The wire protocol carries 65,535 parameters a statement. A run built from a
+    # selection names more than that, and so can the package it is shared in.
+    w = _world(db)
+    row = _asset(db, w.iid, w.uid, "row")
+    db.execute(text("UPDATE asset SET parent_asset_id = :p WHERE id = :r"), {"p": w.b, "r": row})
+    elsewhere = list(range(10**8, 10**8 + 70_000))
+    w.run.configuration = {"target_asset_ids": [w.a, row, *elsewhere]}
+    db.add(w.run)
+    db.flush()
+
+    s = ledger.summary(db, w.run)
+    assert (s.in_scope, s.queued, s.annotated) == (2, 1, 1)
+    assert [i.id for i in ledger.assets(db, w.run, "queued").items] == [w.b]
+
+    shared = types.SimpleNamespace(asset_ids=(w.b, *elsewhere), bundle_ids=())
+    seen = ledger.summary(db, w.run, package=shared)
+    assert (seen.in_scope, seen.queued) == (1, 1)
