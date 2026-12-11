@@ -21,12 +21,12 @@ image:
     pullPolicy: Always
   postgres:
     image: pgvector/pgvector
-    tag: "pg16"
+    tag: "0.8.7-pg16-bookworm"
     pullPolicy: IfNotPresent
     nodes: 1
   redis:
     image: redis
-    tag: "alpine"
+    tag: "8-alpine"
     pullPolicy: IfNotPresent
   minio:
     image: minio/minio

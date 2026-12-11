@@ -1,7 +1,13 @@
 services:
   # Core services, always run, no profile
   db:
-    image: pgvector/pgvector:pg16
+    # Pinned to extension version and Debian release, not the floating `pg16`.
+    # That tag moved to pgvector 1.0.0 on Trixie (2026-12-08): new HNSW/IVFFlat
+    # scan defaults, and a glibc change under an existing PGDATA means collation
+    # version mismatches on every text index. Both are migrations to choose,
+    # not something a `compose pull` should decide. Postgres minors still
+    # arrive: this tag is rebuilt for each 16.x release.
+    image: pgvector/pgvector:0.8.7-pg16-bookworm
     restart: always
     volumes:
       - app-db-data:/var/lib/postgresql/data/pgdata
@@ -52,7 +58,8 @@ services:
     # The dev source bind lives in compose.override.yml — prod runs the image as-is.
 
   redis:
-    image: redis:alpine
+    # Major pinned so a pull never crosses one unasked; minors and patches float.
+    image: redis:8-alpine
     volumes:
       - redis_data:/data
       - ./.config/redis.conf:/usr/local/etc/redis/redis.conf
@@ -191,8 +198,11 @@ services:
   # Bootstrap runs from ./setup.sh over `compose exec` — the image is scratch plus
   # one binary, so there is no shell for a sidecar. No `ports:`: binds live in
   # garage.toml because garage takes them nowhere else.
+  # Last release of the 1.x line, which upstream has declared EOL: security fixes
+  # land on 2.x only. Moving there is a data migration plus a pass over the CLI
+  # calls in setup.sh (garage_bootstrap, rotate_s3), so it is its own change.
   garage:
-    image: dxflrs/garage:v1.2.0
+    image: dxflrs/garage:v1.3.1
     profiles: ["garage"]
     restart: always
     # Named, not env_file: a third-party image has no business holding
