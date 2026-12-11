@@ -86,8 +86,8 @@ def in_scope_counts(session: Session, runs: list[AnnotationRun]) -> dict[int, in
 
     The scope is spelled as rows, ``(run, bundle)`` and ``(run, asset)``; the
     recursive walk expands every run's bundles to their subtrees at once, and
-    each run then counts its roots against its own bundles and ids. Runs with
-    no scope of their own are absent from the result.
+    each run then counts its roots against its own bundles and the documents of
+    what it names. Runs with no scope of their own are absent from the result.
     """
     scopes = {run.id: (run.infospace_id, *run_scope(run)) for run in runs}
     scopes = {rid: s for rid, s in scopes.items() if s[1] or s[2]}
