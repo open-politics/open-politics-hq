@@ -333,22 +333,18 @@ export function useAnnotationSystem({ autoLoadRuns = false } = {}) {
   // Move a run onto another model — or, given neither field, back onto the
   // saved selection — and get it moving. The backend keeps what it replaces
   // on the run's trail; null means the change was refused, and why was said.
-  const setRunModel = useCallback(async (runId: number, model: RunModel): Promise<RunContinued | null> => {
-    if (!activeInfospace?.id) return null;
-    try {
-      const result = await RunsService.setRunModel({ infospaceId: activeInfospace.id, runId, requestBody: model });
-      toast.success(model.model ? `Reads with ${model.model} from the next batch on.` : 'Reads with the saved default from the next batch on.', {
-        description:
-          result.verdict === 'restarted' ? 'The run is back in the queue.'
-          : result.verdict === 'repended' ? 'New material in scope. Reading it.'
-          : result.verdict ? 'Asked a worker to pick it up.'
-          : undefined,
-      });
-      return result;
-    } catch (e: any) {
-      toast.error('Could not change the model.', { description: e.body?.detail || e.message });
-      return null;
-    }
+  // Rejects when the change is refused: the picker that asked says why, in place.
+  const setRunModel = useCallback(async (runId: number, model: RunModel): Promise<RunContinued> => {
+    if (!activeInfospace?.id) throw new Error('No infospace is open.');
+    const result = await RunsService.setRunModel({ infospaceId: activeInfospace.id, runId, requestBody: model });
+    toast.success(model.model ? `Reads with ${model.model} from the next batch on.` : 'Reads with the saved default from the next batch on.', {
+      description:
+        result.verdict === 'restarted' ? 'The run is back in the queue.'
+        : result.verdict === 'repended' ? 'New material in scope. Reading it.'
+        : result.verdict ? 'Asked a worker to pick it up.'
+        : undefined,
+    });
+    return result;
   }, [activeInfospace]);
 
   const retrySingleResult = useCallback(async (resultId: number, customPrompt?: string): Promise<AnnotationRead | null> => {

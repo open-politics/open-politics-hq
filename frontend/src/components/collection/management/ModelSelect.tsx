@@ -30,7 +30,12 @@ export default function ModelSelect({
   const { catalogLoading, needsApiKey, hasApiKey } = useProvidersStore();
   const offering = providers.filter((p) => (p.models?.length ?? 0) > 0);
   const grouped = providers.length > 1;
-  const current = value?.providerId && value.modelId ? encode(value.providerId, value.modelId) : '';
+  // A selection nothing offers any more reads as none: the placeholder, not a
+  // blank. An endpoint that serves another model now leaves exactly that.
+  const offered = !!value?.modelId && offering.some(
+    (p) => p.id === value.providerId && p.models!.some((m) => m.name === value.modelId),
+  );
+  const current = offered ? encode(value!.providerId, value!.modelId!) : '';
 
   const handleChange = (v: string) => {
     const at = v.indexOf(SEP);

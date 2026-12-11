@@ -71,7 +71,7 @@ import { useInfospaceStore } from '@/zustand_stores/storeInfospace';
 import { FormattedAnnotation } from '@/lib/annotations/types';
 import { stripOrder } from '@/lib/annotations/strip';
 import ShareAnnotationRunDialog from './ShareAnnotationRunDialog';
-import { RunModelPicker, modelName, pinnedModel } from './RunModelPicker';
+import { RunModelPicker, UNSERVED_TONE, modelName, pinnedModel, useUnserved } from './RunModelPicker';
 import { VariableSplittingControls } from './VariableSplittingControls';
 import { useCanons } from '@/hooks/useCanons';
 import { useScrollEdges } from '@/hooks/useScrollEdges';
@@ -740,6 +740,7 @@ export default function AnnotationRunnerHeader({
   const annotationCount = summary?.annotations ?? 0;
   const config = (activeRun.configuration ?? {}) as Record<string, any>;
   const { provider, model } = pinnedModel(activeRun);
+  const unserved = useUnserved(activeRun);
   const modelFlags = [
     config.justifications_enabled && 'justified',
     config.include_thoughts && 'thinking',
@@ -1019,9 +1020,12 @@ export default function AnnotationRunnerHeader({
                   icon={Cpu}
                   label="Model"
                   live={phase === 'running'}
-                  detail={(provider || modelFlags.length > 0) && [provider, ...modelFlags].filter(Boolean).join(' · ')}
+                  // The cause, where a run that reads nothing is looked at first.
+                  detail={unserved ? (
+                    <span className={UNSERVED_TONE}>{unserved.name} does not serve it</span>
+                  ) : (provider || modelFlags.length > 0) && [provider, ...modelFlags].filter(Boolean).join(' · ')}
                 >
-                  <RunModelPicker run={activeRun} onSet={(m) => onSetRunModel(activeRun.id, m)}>
+                  <RunModelPicker run={activeRun} unserved={unserved} onSet={(m) => onSetRunModel(activeRun.id, m)}>
                     {model ? modelName(model) : 'Default'}
                   </RunModelPicker>
                 </Step>
