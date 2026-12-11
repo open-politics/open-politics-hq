@@ -572,7 +572,7 @@ def enrich_embedding(ctx: EnrichmentContext, asset_ids: list[int]):
                     "chunk_size": infospace.chunk_size or 512,
                     "chunk_overlap": infospace.chunk_overlap or 50,
                     "work": [],
-                    "asset_ids": set(),
+                    "chunked": set(),
                 }
 
             grp = groups.get(iid)
@@ -595,6 +595,8 @@ def enrich_embedding(ctx: EnrichmentContext, asset_ids: list[int]):
                     overwrite_existing=False,
                 )
 
+            if existing:
+                grp["chunked"].add(asset.id)
             for chunk in existing:
                 has_embedding = (
                     chunk.embedding_model_id == grp["em_id"]
@@ -602,67 +604,66 @@ def enrich_embedding(ctx: EnrichmentContext, asset_ids: list[int]):
                 )
                 if not has_embedding:
                     grp["work"].append((chunk.id, chunk.text_content or ""))
-                    grp["asset_ids"].add(asset.id)
 
         session.commit()
 
-    # Phase 2: Generate embeddings (no DB session)
-    results: dict[int, list] = {}
+    # Phase 2: Embed and store, a request at a time (no session held across
+    # one). What a request returns is written before the next is sent: a batch
+    # cut short by the time limit keeps what it embedded, and the next asks
+    # only for the chunks still without a vector. Held in memory until the end,
+    # a batch that needed more than its half hour lost all of it, and was then
+    # handed the same assets again.
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    from app.core.task_utils import run_async_in_celery
 
     EMBED_BATCH = 64  # texts per HTTP call — keeps Ollama requests under timeout
 
-    async def _embed():
-        for iid, grp in groups.items():
-            if not grp["work"]:
-                continue
-            chunk_ids = [w[0] for w in grp["work"]]
-            texts = [w[1] for w in grp["work"]]
-            target_dim = grp["dimension"]
-            all_vectors: list[list[float]] = []
-            try:
-                for start in range(0, len(texts), EMBED_BATCH):
-                    batch_texts = texts[start : start + EMBED_BATCH]
-                    batch_vecs = await grp["provider"].embed_texts(batch_texts, grp["model_name"])
-                    if len(batch_vecs) != len(batch_texts):
-                        logger.error("Vector count mismatch for infospace %d batch at %d", iid, start)
-                        raise RuntimeError("vector count mismatch")
-                    # Truncate for Matryoshka dimension override (native dim > target dim)
-                    if batch_vecs and len(batch_vecs[0]) > target_dim:
-                        batch_vecs = [v[:target_dim] for v in batch_vecs]
-                    elif batch_vecs and len(batch_vecs[0]) != target_dim:
-                        logger.error("Dimension mismatch for infospace %d: got %d, need %d",
-                                     iid, len(batch_vecs[0]), target_dim)
-                        raise RuntimeError("dimension mismatch")
-                    all_vectors.extend(batch_vecs)
-                    logger.info("Embedded batch %d–%d / %d for infospace %d",
-                                start, start + len(batch_texts), len(texts), iid)
-                results[iid] = list(zip(chunk_ids, all_vectors))
-            except Exception as e:
-                logger.error("Embedding failed for infospace %d: %s", iid, e, exc_info=True)
+    for iid, grp in groups.items():
+        work, target_dim = grp["work"], grp["dimension"]
+        try:
+            for start in range(0, len(work), EMBED_BATCH):
+                part = work[start : start + EMBED_BATCH]
+                vectors = run_async_in_celery(
+                    grp["provider"].embed_texts, [text_ for _, text_ in part], grp["model_name"],
+                )
+                if len(vectors) != len(part):
+                    raise RuntimeError("vector count mismatch")
+                # Truncate for Matryoshka dimension override (native dim > target dim)
+                if vectors and len(vectors[0]) > target_dim:
+                    vectors = [v[:target_dim] for v in vectors]
+                elif vectors and len(vectors[0]) != target_dim:
+                    raise RuntimeError(f"dimension mismatch: got {len(vectors[0])}, need {target_dim}")
+                with ctx.session() as session:
+                    for (chunk_id, _), vector in zip(part, vectors):
+                        chunk = session.get(AssetChunk, chunk_id)
+                        if not chunk:
+                            continue
+                        setattr(chunk, grp["col_name"], vector)
+                        chunk.embedding_model_id = grp["em_id"]
+                        session.add(chunk)
+                    session.commit()
+                logger.info("Embedded batch %d–%d / %d for infospace %d",
+                            start, start + len(part), len(work), iid)
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception as e:
+            logger.error("Embedding failed for infospace %d: %s", iid, e, exc_info=True)
 
-    from app.core.task_utils import run_async_in_celery
-    run_async_in_celery(_embed)
-
-    # Phase 3: Store + mark done
+    # Phase 3: Mark done. An asset is done when none of its chunks waits for a
+    # vector — one an earlier, cut-short batch finished included.
     with ctx.session() as session:
-        for iid, pairs in results.items():
-            grp = groups[iid]
-            for chunk_id, vector in pairs:
-                chunk = session.get(AssetChunk, chunk_id)
-                if not chunk:
-                    continue
-                setattr(chunk, grp["col_name"], vector)
-                chunk.embedding_model_id = grp["em_id"]
-                session.add(chunk)
-
-        enriched_assets: set[int] = set()
-        for iid, pairs in results.items():
-            for chunk_id, _ in pairs:
-                chunk = session.get(AssetChunk, chunk_id)
-                if chunk:
-                    enriched_assets.add(chunk.asset_id)
-
-        for aid in enriched_assets:
-            ctx.done(session, aid)
+        for grp in groups.values():
+            if not grp["chunked"]:
+                continue
+            vector_column = getattr(AssetChunk, grp["col_name"])
+            waiting = set(session.exec(
+                select(AssetChunk.asset_id)
+                .where(AssetChunk.asset_id.in_(grp["chunked"]))
+                .where(AssetChunk.embedding_model_id.is_distinct_from(grp["em_id"]) | vector_column.is_(None))
+                .distinct()
+            ).all())
+            for aid in grp["chunked"] - waiting:
+                ctx.done(session, aid)
 
         session.commit()
