@@ -376,7 +376,7 @@ def _stream(
             row_t = "NULL::timestamptz"
 
     return f"""
-        SELECT CAST(:{pfx}_k AS text) AS sec, b.ann * 100000 + e.ord AS row_id, b.asset_id,
+        SELECT CAST(:{pfx}_k AS text) AS sec, b.ann::bigint * 100000 + e.ord AS row_id, b.asset_id,
                pl.place, CASE WHEN pl.place IS NULL THEN NULL ELSE pl.rung END AS rung,
                COALESCE({row_t}, b.doc_t, b.ats) AS t,
                COALESCE(b.doc_t, b.ats) AS t_asset
