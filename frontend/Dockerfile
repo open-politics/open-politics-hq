@@ -1,6 +1,6 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1
 # Bun's official Debian-based image
-FROM oven/bun AS base
+FROM oven/bun:1 AS base
 
 WORKDIR /app
 

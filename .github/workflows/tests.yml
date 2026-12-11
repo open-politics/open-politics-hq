@@ -26,7 +26,7 @@ jobs:
 
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        image: pgvector/pgvector:0.8.7-pg16-bookworm
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: testpassword
@@ -40,7 +40,7 @@ jobs:
           --health-retries 10
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Invariants
         # Supersede cascades and content hashing each live in exactly one
@@ -59,7 +59,7 @@ jobs:
           fi
           exit $fail
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
@@ -67,13 +67,13 @@ jobs:
         env:
           UV_PROJECT_ENVIRONMENT: ${{ env.pythonLocation }}
         run: |
-          pip install uv==0.12.17
+          pip install uv==0.13.14
           uv lock --check
           uv sync --frozen --extra dev --no-install-project
 
       # A service container can't take a command, so no --requirepass there.
       - name: Redis
-        run: docker run -d --name redis -p 6379:6379 redis:alpine redis-server --requirepass "$REDIS_PASSWORD"
+        run: docker run -d --name redis -p 6379:6379 redis:8-alpine redis-server --requirepass "$REDIS_PASSWORD"
 
       - name: Migrate
         run: alembic upgrade head

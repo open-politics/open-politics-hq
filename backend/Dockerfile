@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1
 
 # ── base ─────────────────────────────────────────────────────────────────────
 # Interpreter, uv, and the env vars that shape every uv call below.
@@ -37,7 +37,7 @@ FROM base AS deps
 # A pinned static binary instead of `pip install uv`: that layer cost 61MB and
 # floated to whatever uv released that day. It lives only in this stage — the
 # runtime stage branches off `base`, so uv never reaches a pushed image.
-COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.14 /uv /uvx /bin/
 
 # Derived from `stack.environment` in HQ.yml by setup.sh (local -> true).
 # Defaults to false so anything that builds without passing a build arg — the

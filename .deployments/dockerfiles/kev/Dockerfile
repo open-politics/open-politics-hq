@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1
 #
 # Kev — small calibrated decision models behind TypeSafe's System One API.
 # Upstream ships no image, so HQ builds one. CPU only: the weights are a LoRA
@@ -20,7 +20,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends curl
 
 # A pinned static binary, the same one backend/Dockerfile uses.
-COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.14 /uv /bin/
 
 ENV PYTHONUNBUFFERED=1 \
     UV_LINK_MODE=copy \
