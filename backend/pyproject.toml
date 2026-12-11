@@ -13,6 +13,10 @@ dependencies = [
 
     # --- database ---
     "sqlmodel>=0.0.22",
+    # Imported directly in ~200 modules, so it is declared rather than inherited
+    # from sqlmodel. Held on 2.0: 2.1 is a new series (Row/typing changes, no
+    # default greenlet) and wants its own pass, not a ride-along in a lock refresh.
+    "sqlalchemy>=2.0.59,<2.1",
     "psycopg[binary]>=3.2",
     "alembic>=1.14",
     "pgvector>=0.3",
@@ -36,7 +40,10 @@ dependencies = [
     "tenacity>=9.0",
 
     # --- content processing ---
-    "pymupdf>=1.25",
+    # Held on 1.x: 2.x makes pymupdf-layout, pymupdf4llm, onnxruntime, numpy and
+    # networkx hard dependencies. We open PDFs and read text; that is an ML
+    # layout stack in every backend image for a feature nothing calls.
+    "pymupdf>=1.25,<2",
     "newspaper4k>=0.9",
     "feedparser>=6.0",
     "openpyxl>=3.1",
