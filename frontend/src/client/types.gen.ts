@@ -177,6 +177,7 @@ export type AnnotationRunRead = {
 } | null);
     progress_total?: (number | null);
     progress_current?: (number | null);
+    trail?: Array<RunReading>;
 };
 
 export type AnnotationRunsOut = {
@@ -3422,10 +3423,11 @@ export type RssSourceCreateRequest = {
 /**
  * What asking a run to continue did (`annotation.tasks.reconcile`):
  * handed back from a worker that died, dispatched again, re-pended for new
- * content — or nothing, because it is already moving or has nothing left.
+ * content, tried again after it failed — or nothing, because it is already
+ * moving or has nothing left.
  */
 export type RunContinued = {
-    verdict?: ('reclaimed' | 'dispatched' | 'repended' | null);
+    verdict?: ('reclaimed' | 'dispatched' | 'repended' | 'restarted' | null);
     run: AnnotationRunRead;
 };
 
@@ -3457,6 +3459,26 @@ export type RunLedgerSummary = {
         [key: string]: (number);
     };
     last_annotated_at?: (string | null);
+};
+
+/**
+ * The model a run is to read with. Left empty, the run follows the saved
+ * selection for annotation.
+ */
+export type RunModel = {
+    provider?: (string | null);
+    model?: (string | null);
+};
+
+/**
+ * A model a run read with before the one it reads with now
+ * (`annotation.plan.read_with`).
+ */
+export type RunReading = {
+    provider?: (string | null);
+    model?: (string | null);
+    until: string;
+    by?: (number | null);
 };
 
 export type RunSchemas = {
@@ -7320,6 +7342,16 @@ export type ContinueRunData = {
 };
 
 export type ContinueRunResponse = (RunContinued);
+
+export type SetRunModelData = {
+    infospaceId: number;
+    packageToken?: (string | null);
+    requestBody: RunModel;
+    runId: number;
+    xPackageToken?: (string | null);
+};
+
+export type SetRunModelResponse = (RunContinued);
 
 export type ExtendRunData = {
     infospaceId: number;
