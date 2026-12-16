@@ -45,7 +45,8 @@ services:
       - ./.github/seed:/app/seed:ro
       - ${LOCAL_STORAGE_HOST_PATH:-./.store/local_fs}:${LOCAL_STORAGE_BASE_PATH:-/data/storage}
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:$${BACKEND_PORT:-8022}/api/v1/healthz/liveness >/dev/null"]
+      # --max-time under timeout: docker leaves a timed-out probe running
+      test: ["CMD-SHELL", "curl -fsS --max-time 4 http://127.0.0.1:$${BACKEND_PORT:-8022}/api/v1/healthz/liveness >/dev/null"]
       interval: 10s
       timeout: 5s
       retries: 30
@@ -74,7 +75,7 @@ services:
       # Single $ on purpose: redis gets its password by compose interpolation on
       # the command line, not from env_file, so there is no $REDIS_PASSWORD
       # inside the container for the container shell to expand.
-      test: ["CMD-SHELL", "redis-cli -p ${REDIS_PORT:-6379} -a '${REDIS_PASSWORD}' --no-auth-warning ping | grep -q PONG"]
+      test: ["CMD-SHELL", "timeout 4 redis-cli -p ${REDIS_PORT:-6379} -a '${REDIS_PASSWORD}' --no-auth-warning ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -261,7 +262,7 @@ services:
     healthcheck:
       # The first boot downloads a ~9GB base model before the server answers;
       # start_period is that wait, not a guess about how slow the model is.
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${HQ_KEV_PORT:-8009}/v1/models >/dev/null"]
+      test: ["CMD-SHELL", "curl -fsS --max-time 8 http://127.0.0.1:${HQ_KEV_PORT:-8009}/v1/models >/dev/null"]
       interval: 30s
       timeout: 10s
       retries: 5
@@ -280,7 +281,7 @@ services:
       - "8080"
     shm_size: 4g
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8080/status || exit 1"]
+      test: ["CMD-SHELL", "curl -f --max-time 8 http://localhost:8080/status || exit 1"]
       interval: 30s
       timeout: 10s
       retries: 3
