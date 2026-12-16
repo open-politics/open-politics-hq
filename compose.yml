@@ -61,6 +61,8 @@ services:
   redis:
     # Major pinned so a pull never crosses one unasked; minors and patches float.
     image: redis:8-alpine
+    # time to finish writing its log; killed mid-write, it won't start again
+    stop_grace_period: 1m
     volumes:
       - redis_data:/data
       - ./.config/redis.conf:/usr/local/etc/redis/redis.conf
