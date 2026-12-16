@@ -2160,7 +2160,7 @@ export function NetworkPanel({
         </div>
       )}
       {base && (stream.error || stream.stale || base.newest != null) && (
-        <div className={cn(HUD_GLASS, 'pointer-events-none absolute bottom-2 left-1/2 flex -translate-x-1/2 items-center gap-2 whitespace-nowrap px-2.5 py-1')}>
+        <div className={cn(HUD_GLASS, 'pointer-events-none absolute bottom-2 left-1/2 flex max-w-[92%] -translate-x-1/2 items-center gap-2 px-2.5 py-1')}>
           <span className={cn(HUD_NUM, 'text-hud-dim')}>
             {stream.error ? `The ${base.newest != null ? 'whole ' : ''}graph did not arrive: ${stream.error}` : (
               <>
