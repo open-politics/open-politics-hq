@@ -12,7 +12,9 @@
 
     frame     denominators + the watermark (the overview's frame)
     building  every few seconds while the graph assembles: elapsed time
-    network   the graph, as columns — see ``graph/network.py``
+    network   the graph, as columns — see ``graph/network.py``. A big run not
+              at hand sends first looks before it, the graph of its newest
+              annotations (``meta.newest``), each replaced by the next
     ready     the initial load is complete
     ── then, while the run can still change ──
     frame · network     again, after each burst of commits, as a full replacement
@@ -24,7 +26,9 @@ configured by ``graph/reading.py`` — but read under the overview's run scope
 positions and paints each node, and the way back to the documents behind it.
 
 Results are cached per ``(run, watermark, basis)``, like the overview's: a
-graph is minutes of work on a big run and nothing at all to reopen.
+graph is minutes of work on a big run and nothing at all to reopen. One build
+per key and process, kept when it ends whether or not its stream is still
+there, and shelved for the host's other workers.
 """
 from __future__ import annotations
 
@@ -46,9 +50,11 @@ from app.api.modules.graph import network as net
 from app.api.modules.graph.reading import collect, configure
 from app.api.modules.identity_infospace_user.access import Access, Requires
 from app.api.routes.overview import OverviewAsset
+from app.core import collector
 from app.core.db import engine
 from app.core.filters import MergeMap
 from app.core.recent import Recent
+from app.core.shelf import Shelf
 
 logger = logging.getLogger(__name__)
 
@@ -58,8 +64,22 @@ router = APIRouter(prefix="/infospaces/{infospace_id}/runs", tags=["Network"])
 #: proxy from closing a stream that has been silent for minutes.
 HEARTBEAT_SECONDS = 5.0
 
-#: Graphs kept per process. Each is a run's whole graph in columns — a few MB.
-_CACHE: Recent[dict[str, Any]] = Recent(8)
+#: Graphs kept per process, as the JSON a ``network`` event carries — a run's
+#: whole graph in columns, a few MB. Encoded once, where it is built: every
+#: stream after that sends the same text.
+_CACHE: Recent[str] = Recent(8)
+
+#: The same graphs where the host's other workers find them.
+_SHELF = Shelf("network", keep=32)
+
+#: Graphs being built in this process: when each started, and its task. A
+#: stream that asks meanwhile joins; one cut off leaves the build running.
+_BUILDS: dict[tuple, tuple[float, asyncio.Task[str | None]]] = {}
+
+#: First looks: the newest annotations, this many, on a run at least
+#: ``LOOK_SHARE`` times as big — seconds of reading ahead of minutes.
+LOOKS = (250, 2_500)
+LOOK_SHARE = 4
 
 
 class NetworkRequest(BaseModel):
@@ -93,36 +113,78 @@ class _Run:
             }, sort_keys=True, default=str).encode()).hexdigest()[:16]
             return out
 
-    def network(self) -> dict[str, Any]:
+    def network(self, newest: int | None = None) -> str | None:
+        """The run's graph as a ``network`` event sends it: packed, then
+        encoded here, with the build and off the loop. Encoding a big run's
+        graph per send was seconds on the loop for every reader of it.
+
+        ``newest`` reads only that many of the latest annotations; None when
+        the query finds nothing among them, which says nothing of the run."""
         started = time.monotonic()
-        with Session(engine) as session:
+        with collector.held(), Session(engine) as session:
             aq = self._scope(session).query()
+            if newest is not None:
+                aq = aq.newest(newest)
             source, parsed = configure(aq, q=self.body.q)
             graph = collect(aq, source, parsed, top_n_nodes=self.body.max_nodes, top_n_edges=None)
             out = net.pack(session, graph)
+        if newest is not None and not out["nodes"]["id"]:
+            return None
         cap = self.body.max_nodes
         out["meta"] = {
             "ms": int((time.monotonic() - started) * 1000),
             "capped": cap is not None and len(out["nodes"]["id"]) >= cap,
+            "newest": newest,
         }
-        return out
+        # Columns of strings, numbers and nulls: nothing for an encoder to
+        # coerce, so this is the value the event encoder wrote, without spaces.
+        return json.dumps(out, separators=(",", ":"))
 
 
 def _event(kind: str, data: Any, watermark: int) -> ServerSentEvent:
     return ServerSentEvent(data=data, event=kind, id=str(watermark))
 
 
-async def _built(run: _Run, watermark: int):
-    """Build the graph off the loop, saying so every few seconds; the graph
-    itself is the last thing yielded."""
-    started = time.monotonic()
-    task = asyncio.ensure_future(asyncio.to_thread(run.network))
-    while True:
+def _network(graph: str, watermark: int) -> ServerSentEvent:
+    # Already JSON — ``data`` would encode it again, as a string.
+    return ServerSentEvent(raw_data=graph, event="network", id=str(watermark))
+
+
+async def _at_hand(key: tuple) -> str | None:
+    """A finished graph: this process's, or one another worker shelved."""
+    graph = _CACHE.get(key)
+    if graph is None:
+        graph = await asyncio.to_thread(_SHELF.get, key)
+        if graph is not None:
+            _CACHE.put(key, graph)
+    return graph
+
+
+def _build(key: tuple, run: _Run, newest: int | None) -> tuple[float, asyncio.Task[str | None]]:
+    """The graph under ``key``: at hand, on its way here, or started now."""
+    if key not in _BUILDS:
+        async def build() -> str | None:
+            try:
+                graph = await _at_hand(key)
+                if graph is None:
+                    graph = await asyncio.to_thread(run.network, newest)
+                    if graph is not None:
+                        _CACHE.put(key, graph)
+                        await asyncio.to_thread(_SHELF.put, key, graph)
+                return graph
+            finally:
+                _BUILDS.pop(key, None)
+        _BUILDS[key] = (time.monotonic(), asyncio.create_task(build()))
+    return _BUILDS[key]
+
+
+async def _beats(started: float, task: asyncio.Future, watermark: int):
+    """``building`` every few seconds until ``task`` is done. Whoever stops
+    listening does not stop it."""
+    while not task.done():
         done, _ = await asyncio.wait({task}, timeout=HEARTBEAT_SECONDS)
-        if done:
-            yield task.result()
-            return
-        yield _event("building", {"elapsed_ms": int((time.monotonic() - started) * 1000)}, watermark)
+        if not done:
+            yield _event("building", {"elapsed_ms": int((time.monotonic() - started) * 1000)}, watermark)
 
 
 @router.post("/{run_id}/network", response_class=EventSourceResponse)
@@ -144,20 +206,28 @@ async def network_stream(
         watermark = frame["watermark"]
         yield _event("frame", frame, watermark)
 
-        async def read(watermark: int, basis: str):
-            key = (access.infospace_id, run_id, watermark, basis)
-            graph = _CACHE.get(key)
-            if graph is None:
-                async for item in _built(run, watermark):
-                    if isinstance(item, ServerSentEvent):
-                        yield item
-                    else:
-                        graph = item
-                _CACHE.put(key, graph)
-            yield _event("network", graph, watermark)
+        async def read(frame: dict[str, Any], looks: tuple[int, ...] = ()):
+            watermark, total = frame["watermark"], frame["totals"]["annotations"]
+            key = (access.infospace_id, run_id, watermark, frame["basis"])
+            steps = [n for n in looks if n * LOOK_SHARE <= total] + [None]
+            # What is at hand goes first, for itself and every smaller look.
+            for i in reversed(range(len(steps))):
+                graph = await _at_hand((*key, steps[i]))
+                if graph is not None:
+                    yield _network(graph, watermark)
+                    steps = steps[i + 1:]
+                    break
+            for n in steps:
+                began, build = _build((*key, n), run, n)
+                async for beat in _beats(began, build, watermark):
+                    yield beat
+                if n is not None and build.exception() is not None:
+                    logger.warning("first look at run %s failed", run_id, exc_info=build.exception())
+                elif (graph := build.result()) is not None:
+                    yield _network(graph, watermark)
 
-        cached = _CACHE.get((access.infospace_id, run_id, watermark, frame["basis"])) is not None
-        async for event in read(watermark, frame["basis"]):
+        cached = await _at_hand((access.infospace_id, run_id, watermark, frame["basis"], None)) is not None
+        async for event in read(frame, LOOKS):
             yield event
         yield _event("ready", {"ms": int((time.monotonic() - started) * 1000),
                                "cached": cached}, watermark)
@@ -171,7 +241,7 @@ async def network_stream(
                 continue
             watermark = frame["watermark"]
             yield _event("frame", frame, watermark)
-            async for event in read(watermark, frame["basis"]):
+            async for event in read(frame):
                 yield event
         yield _event("deadline", {}, watermark)
 

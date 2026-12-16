@@ -360,6 +360,18 @@ class AnnotationQuery:
         self._asset_ids = asset_ids
         return self
 
+    def newest(self, n: int) -> AnnotationQuery:
+        """Narrow to the assets behind the ``n`` newest annotations: a first
+        look at a run too big to read whole before showing anything."""
+        clauses, params = self._base_where(include_cursor=False)
+        rows = self._session.execute(text(f"""
+            SELECT DISTINCT latest.asset_id FROM (
+                SELECT a.asset_id FROM annotation a WHERE {' AND '.join(clauses)}
+                ORDER BY a.seq DESC NULLS LAST, a.id DESC LIMIT :newest
+            ) latest
+        """), {**params, "newest": n})
+        return self.assets([r.asset_id for r in rows])
+
     def filter(self, fs: FilterSet) -> AnnotationQuery:
         self._conditions.extend(fs.conditions)
         return self
