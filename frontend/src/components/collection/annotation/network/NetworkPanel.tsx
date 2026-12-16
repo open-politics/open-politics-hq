@@ -1960,6 +1960,9 @@ export function NetworkPanel({
               {base.capped && (
                 <p className={cn(HUD_PROSE, 'text-hud-dimmer')}>The most frequent {base.size.toLocaleString()} only.</p>
               )}
+              {base.newest != null && (
+                <p className={cn(HUD_PROSE, 'text-hud-dimmer')}>From the newest {base.newest.toLocaleString()} results so far.</p>
+              )}
             </div>
           )}
           <HudSegmented size="sm" className="mt-2 w-full"
@@ -2141,7 +2144,7 @@ export function NetworkPanel({
       )}
 
       {/* ── States ─────────────────────────────────────────────────────── */}
-      {(!base || stream.error) && (
+      {!base && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
           <div className={cn(HUD_SURFACE, 'pointer-events-auto max-w-[340px] rounded-lg px-4 py-3 text-center')}>
             <p className={cn(HUD_PROSE, 'text-hud-dim')}>
@@ -2156,11 +2159,22 @@ export function NetworkPanel({
           </div>
         </div>
       )}
-      {base && stream.stale && (
-        <div className={cn(HUD_GLASS, 'pointer-events-none absolute bottom-2 left-1/2 -translate-x-1/2 px-2.5 py-1')}>
+      {base && (stream.error || stream.stale || base.newest != null) && (
+        <div className={cn(HUD_GLASS, 'pointer-events-none absolute bottom-2 left-1/2 flex -translate-x-1/2 items-center gap-2 whitespace-nowrap px-2.5 py-1')}>
           <span className={cn(HUD_NUM, 'text-hud-dim')}>
-            Building{stream.elapsedMs ? ` · ${Math.round(stream.elapsedMs / 1000)}s` : '…'}
+            {stream.error ? `The ${base.newest != null ? 'whole ' : ''}graph did not arrive: ${stream.error}` : (
+              <>
+                {base.newest != null && !stream.stale && (
+                  `Newest ${base.newest.toLocaleString()}${stream.frame ? ` of ${stream.frame.totals.annotations.toLocaleString()}` : ''} results · whole graph `
+                )}
+                {base.newest != null && !stream.stale ? 'building' : 'Building'}
+                {stream.elapsedMs ? ` · ${Math.round(stream.elapsedMs / 1000)}s` : '…'}
+              </>
+            )}
           </span>
+          {stream.error && (
+            <HudButton size="sm" className="pointer-events-auto" onClick={stream.refresh}>Try again</HudButton>
+          )}
         </div>
       )}
       {resolution.error && (

@@ -2,7 +2,8 @@
  * SSE transport primitive.
  *
  * One function: connectSSE. Handles auth headers, fetch + ReadableStream,
- * SSE frame parsing (id/event/data fields), and AbortSignal cleanup.
+ * SSE frame parsing (frameReader splits the stream into frames, then the
+ * id/event/data fields of each), and AbortSignal cleanup.
  *
  * Does NOT reconnect — callers own that policy (useStream adds backoff,
  * usePhasedQuery doesn't reconnect at all). This keeps the transport
@@ -55,6 +56,39 @@ export async function resolveAuthHeaders(): Promise<Record<string, string>> {
     }
   } catch { /* resolver failed, proceed without */ }
   return headers;
+}
+
+/**
+ * Split an SSE stream into its frames, however the bytes were chunked.
+ *
+ * Feed it decoded text as it arrives; it calls back once per complete frame —
+ * the text between two blank lines. The pieces of a frame are kept apart
+ * until its blank line arrives and joined once, so a frame costs its own
+ * length. A run's network is one frame of tens of megabytes arriving in
+ * thousands of chunks: appended to one string that was split again on every
+ * chunk, it cost the square of that — seconds of main thread at 10 MB, a
+ * minute and more at 40.
+ */
+export function frameReader(onFrame: (frame: string) => void): (decoded: string) => void {
+  // The pieces of the frame being read, and a newline held back from the last
+  // chunk: the blank line that ends a frame may straddle two chunks.
+  let parts: string[] = [];
+  let held = '';
+  return (decoded) => {
+    const text = held + decoded;
+    let from = 0;
+    let at: number;
+    while ((at = text.indexOf('\n\n', from)) !== -1) {
+      parts.push(text.slice(from, at));
+      const frame = parts.length === 1 ? parts[0] : parts.join('');
+      parts = [];
+      if (frame.trim()) onFrame(frame);
+      from = at + 2;
+    }
+    held = text.endsWith('\n') && from < text.length ? '\n' : '';
+    const rest = text.slice(from, text.length - held.length);
+    if (rest) parts.push(rest);
+  };
 }
 
 /**
@@ -121,8 +155,28 @@ export async function connectSSE(options: SSEOptions): Promise<void> {
 
   const reader = resp.body.getReader();
   const decoder = new TextDecoder('utf-8');
-  let buffer = '';
   let chunkCount = 0;
+
+  const feed = frameReader((frame) => {
+    let eventType = 'message';
+    let eventData = '';
+    let eventId: string | undefined;
+
+    for (const line of frame.split('\n')) {
+      if (line.startsWith('event: ')) {
+        eventType = line.slice(7).trim();
+      } else if (line.startsWith('data: ')) {
+        eventData += (eventData ? '\n' : '') + line.slice(6);
+      } else if (line.startsWith('id: ')) {
+        eventId = line.slice(4).trim();
+      }
+      // Lines starting with ':' are comments (keepalive), ignored
+    }
+
+    if (eventType || eventData) {
+      onEvent({ id: eventId, type: eventType, data: eventData });
+    }
+  });
 
   try {
     while (true) {
@@ -133,37 +187,7 @@ export async function connectSSE(options: SSEOptions): Promise<void> {
         break;
       }
       chunkCount += 1;
-      const decoded = decoder.decode(value, { stream: true });
-      // eslint-disable-next-line no-console
-      console.log('[sse] chunk', chunkCount, 'bytes:', value?.byteLength, 'decoded[0..120]:', decoded.slice(0, 120));
-      buffer += decoded;
-
-      // SSE frames are delimited by double newlines
-      const blocks = buffer.split('\n\n');
-      buffer = blocks.pop() || '';
-
-      for (const block of blocks) {
-        if (!block.trim()) continue;
-
-        let eventType = 'message';
-        let eventData = '';
-        let eventId: string | undefined;
-
-        for (const line of block.split('\n')) {
-          if (line.startsWith('event: ')) {
-            eventType = line.slice(7).trim();
-          } else if (line.startsWith('data: ')) {
-            eventData += (eventData ? '\n' : '') + line.slice(6);
-          } else if (line.startsWith('id: ')) {
-            eventId = line.slice(4).trim();
-          }
-          // Lines starting with ':' are comments (keepalive), ignored
-        }
-
-        if (eventType || eventData) {
-          onEvent({ id: eventId, type: eventType, data: eventData });
-        }
-      }
+      feed(decoder.decode(value, { stream: true }));
     }
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') return;

@@ -116,6 +116,11 @@ export function useNetwork({
                 setElapsed(data?.elapsed_ms ?? 0);
                 break;
               case 'network': {
+                // A reconnect sends its first looks again: keep what is on
+                // screen when it already reads at least as much of the run.
+                const newest = (data as NetworkWire).meta.newest ?? null;
+                const held = REMEMBERED.get(key)?.network;
+                if (newest != null && held && (held.newest == null || held.newest >= newest)) break;
                 const network = decodeNetwork(data as NetworkWire);
                 remember(key, { network, frame: latestFrame });
                 setShown({ key, network, frame: latestFrame });

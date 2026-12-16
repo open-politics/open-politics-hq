@@ -56,7 +56,9 @@ export interface NetworkWire {
   /** Each annotation's asset, and that asset's own timestamp (epoch s). */
   assets: { annotation: number[]; asset: number[]; time: (number | null)[] };
   dropped_edges: number;
-  meta: { ms: number; capped: boolean };
+  /** `newest`: a first look, built from that many of the run's latest
+   *  annotations; the whole graph follows. Absent or null: the whole. */
+  meta: { ms: number; capped: boolean; newest?: number | null };
 }
 
 export type NodeKind = 'entity' | 'occurrence';
@@ -121,6 +123,8 @@ export interface Network {
 
   readonly droppedEdges: number;
   readonly capped: boolean;
+  /** How many of the newest annotations this first look reads; null: all. */
+  readonly newest: number | null;
   readonly buildMs: number;
 }
 
@@ -204,6 +208,7 @@ export function decodeNetwork(w: NetworkWire): Network {
     coordNames: w.vocab.coord.map((c) => c[2]),
     droppedEdges: w.dropped_edges,
     capped: w.meta.capped,
+    newest: w.meta.newest ?? null,
     buildMs: w.meta.ms,
   });
 }
