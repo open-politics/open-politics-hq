@@ -328,6 +328,48 @@ def test_a_person_deciding_meanwhile_wins(world):
     assert [e for _, _, e, _ in ctx.events] == ["judging"]          # the model's answer was dropped
 
 
+class Failing:
+    def __init__(self, error):
+        self.error, self.calls = error, 0
+
+    async def judge(self, state, questions, model_name=None):
+        self.calls += 1
+        raise self.error
+
+
+def test_an_endpoint_that_does_not_answer_stops_the_line(world):
+    """Not the group's failure: nothing is charged to it, nothing more is sent,
+    and the error reaches the task's own backoff."""
+    w = world
+    dec.save_settings(w.db, w.run, running=True)
+    w.db.flush()
+    judge = Failing(RuntimeError("kev decision request failed: All connection attempts failed"))
+    ctx = FakeCtx(w.db, w.run.infospace_id, judge)
+    with pytest.raises(RuntimeError):
+        judge_entity_decisions(ctx, [w.row.id, w.row.id])
+    assert judge.calls == 1 and ctx.failed == [] and w.row.status == "pending"
+
+
+def test_a_group_that_cannot_be_asked_fails_whole_and_once(db):
+    uid = _user(db, "resolver-unasked")
+    iid = _infospace(db, uid, "resolver-unasked")
+    run = db.get(AnnotationRun, _run(db, iid, uid, "r"))
+    nodes = [_node("Trump", "Person", 417, [1]), _node("Donald Trump", "Person", 7000, [1, 2]),
+             _node("President Trump", "Person", 110, [2]), _node("Iran", "State", 4, [2])]
+    dec.seed(db, run, types.SimpleNamespace(nodes=nodes, edges=[]))
+    dec.save_settings(db, run, running=True)
+    db.flush()
+    group = [r.id for r in db.exec(select(EntityDecision).where(EntityDecision.run_id == run.id,
+                                                                EntityDecision.a_name == "Donald Trump")
+                                   .order_by(EntityDecision.id)).all()]
+    assert len(group) == 2
+
+    judge = Failing(ValueError("kev rejected the questions"))
+    ctx = FakeCtx(db, iid, judge)
+    judge_entity_decisions(ctx, group)
+    assert judge.calls == 1 and ctx.failed == group
+
+
 def test_the_first_pairs_are_filed_first(db):
     uid = _user(db, "resolver-first")
     iid = _infospace(db, uid, "resolver-first")

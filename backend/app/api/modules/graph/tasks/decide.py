@@ -133,7 +133,10 @@ def _group(session, row: EntityDecision) -> list[EntityDecision]:
 )
 def judge_entity_decisions(ctx: TaskContext, ids: list[int]):
     judge = ctx.provider("logic")
+    unasked: set[int] = set()
     for decision_id in ids:
+        if decision_id in unasked:
+            continue
         # Read everything fresh per group: a pause, a scope change or a manual
         # decision made while the previous group was being judged all count.
         # A batch's later ids are mostly the same group, already decided here.
@@ -153,12 +156,13 @@ def judge_entity_decisions(ctx: TaskContext, ids: list[int]):
 
         try:
             answers = run_async_in_celery(judge.judge, state, questions)
-        except Exception as e:  # noqa: BLE001 — one group must not stop the line
-            from app.api.modules.foundation_service_providers import ProviderError
-            if isinstance(e, ProviderError):
-                raise
-            logger.warning("judge_entity_decisions: group of %s failed: %s", decision_id, e)
-            ctx.item_failed(decision_id)
+        except ValueError as e:
+            # A group that cannot be asked fails whole and the line goes on. An
+            # endpoint that did not answer raises past here: the task backs off.
+            logger.warning("judge_entity_decisions: group of %s cannot be asked: %s", decision_id, e)
+            for member in member_ids:
+                ctx.item_failed(member)
+            unasked.update(member_ids)
             continue
 
         with ctx.session() as session:
