@@ -128,7 +128,7 @@ def _pending_with_ready_parent(iid: int):
       self_chain=True,
       batch=50,
       queue="processing",
-      max_concurrency=settings.CELERY_PROCESSING_CONCURRENCY,
+      max_concurrency=settings.celery_processing_concurrency,
       # A container type's `process` does real work inside this task: a PDF
       # splits into pages, an archive unrolls (nested, in-process), a feed
       # document runs the whole acquire spine over its entries — which now

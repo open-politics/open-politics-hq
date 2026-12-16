@@ -1,10 +1,12 @@
+import base64
+from dataclasses import dataclass
 import hashlib
 import logging
 import os
 import secrets
 from pathlib import Path
 import warnings
-from typing import Annotated, Any, Literal, Dict, List, Optional, Union
+from typing import Annotated, Any, Callable, Literal, Dict, List, Optional, Union
 from pydantic import (
     AliasChoices,
     AliasPath,
@@ -61,6 +63,25 @@ HQ_CONFIG_FILE = _find_hq_config()
 HQ_CONFIG_EXPLICIT = bool(os.environ.get("HQ_CONFIG_FILE"))
 
 ACCESS_LEVELS = ("all", "superuser", "byok", "none")
+
+
+@dataclass(frozen=True)
+class Generated:
+    """A secret a deployment makes for itself.
+
+    ``python -m app.cli.provision`` writes the ones a secrets file lacks, and
+    the placeholder gate refuses to run without them.
+    """
+
+    make: Callable[[], str]
+
+
+def _token() -> str:
+    return secrets.token_urlsafe(24)
+
+
+def _fernet_key() -> str:
+    return base64.urlsafe_b64encode(os.urandom(32)).decode()
 
 
 def is_yaml_backed(field) -> bool:
@@ -136,7 +157,7 @@ class AppSettings(BaseSettings):
         )
 
     API_V1_STR: str = "/api/v1"
-    SECRET_KEY: str = secrets.token_urlsafe(32)
+    SECRET_KEY: Annotated[str, Generated(_token)] = secrets.token_urlsafe(32)
     # 60 minutes * 24 hours * 8 days = 8 days
     ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(validation_alias=AliasChoices("ACCESS_TOKEN_EXPIRE_MINUTES", AliasPath("deployment", "users", "token_expiry_minutes")), default=60 * 24 * 8, ge=1)
     DOMAIN: str = Field(validation_alias=AliasChoices("DOMAIN", AliasPath("deployment", "network", "domain")), default="localhost")
@@ -165,6 +186,26 @@ class AppSettings(BaseSettings):
             raise ValueError(f"{info.field_name} is {v}; use a positive number or \"auto\".")
         return v
 
+    def _workers(self, configured: Union[Literal["auto"], int], per_cpu: int, low: int, high: int) -> int:
+        if configured != "auto":
+            return configured
+        return max(low, min(high, (os.cpu_count() or 2) * per_cpu))
+
+    @property
+    def backend_workers(self) -> int:
+        return self._workers(self.BACKEND_WORKERS, 1, 2, 8)
+
+    @property
+    def celery_concurrency(self) -> int:
+        return self._workers(self.CELERY_WORKERS, 2, 2, 8)
+
+    # Size of the `processing` worker pool. item_processing admits this many
+    # chains per infospace, so the pool is never left half idle behind the
+    # @task default of 4.
+    @property
+    def celery_processing_concurrency(self) -> int:
+        return self._workers(self.CELERY_PROCESSING_WORKERS, 1, 2, 6)
+
     @computed_field  # type: ignore[misc]
     @property
     def server_host(self) -> str:
@@ -191,7 +232,7 @@ class AppSettings(BaseSettings):
     POSTGRES_SERVER: str = Field(validation_alias=AliasPath("deployment", "services", "database", "host"))
     POSTGRES_PORT: int = Field(validation_alias=AliasChoices("POSTGRES_PORT", AliasPath("deployment", "services", "database", "port")), default=5432, ge=1, le=65535)
     POSTGRES_USER: str = Field(validation_alias=AliasPath("deployment", "services", "database", "user"))
-    POSTGRES_PASSWORD: str
+    POSTGRES_PASSWORD: Annotated[str, Generated(_token)]
     POSTGRES_DB: str = Field(validation_alias=AliasChoices("POSTGRES_DB", AliasPath("deployment", "services", "database", "name")), min_length=1)
     POSTGRES_SSL_MODE: Optional[Literal["", "disable", "allow", "prefer", "require", "verify-ca", "verify-full"]] = Field(validation_alias=AliasChoices("POSTGRES_SSL_MODE", AliasPath("deployment", "services", "database", "ssl_mode")), default=None)
 
@@ -241,8 +282,8 @@ class AppSettings(BaseSettings):
         return bool(self.SMTP_HOST and self.SMTP_PORT and self.EMAILS_FROM_EMAIL)
 
     # TODO: update type to EmailStr when sqlmodel supports it
-    FIRST_SUPERUSER: str
-    FIRST_SUPERUSER_PASSWORD: str
+    FIRST_SUPERUSER: Annotated[str, Generated(lambda: "admin@localhost")]
+    FIRST_SUPERUSER_PASSWORD: Annotated[str, Generated(_token)]
     USERS_OPEN_REGISTRATION: bool = Field(validation_alias=AliasChoices("USERS_OPEN_REGISTRATION", AliasPath("deployment", "users", "open_registration")), default=False)
     REQUIRE_EMAIL_VERIFICATION: bool = Field(validation_alias=AliasChoices("REQUIRE_EMAIL_VERIFICATION", AliasPath("deployment", "users", "require_email_verification")), default=True)
 
@@ -307,10 +348,6 @@ class AppSettings(BaseSettings):
     MAX_UPLOAD_SIZE_BYTES: int = Field(validation_alias=AliasChoices("MAX_UPLOAD_SIZE_BYTES", AliasPath("deployment", "processing", "max_upload_size_bytes")), default=1024 * 1024 * 1024, ge=1)  # 1GB default
     # PDF processing: max pages per document (0 = no limit, for 400GB+ bulk deployments)
     PDF_MAX_PAGES: int = Field(validation_alias=AliasChoices("PDF_MAX_PAGES", AliasPath("deployment", "processing", "pdf_max_pages")), default=0, ge=0, description="Max pages to process per PDF; 0 = no limit")
-    # Size of the `processing` worker pool (compose passes the same variable to its
-    # --concurrency). item_processing admits this many chains per infospace, so the
-    # pool is never left half idle behind the @task default of 4.
-    CELERY_PROCESSING_CONCURRENCY: int = Field(validation_alias=AliasChoices("CELERY_PROCESSING_CONCURRENCY"), default=4, ge=1)
     # Which containers this deployment starts, and where each provider lives.
     # Read by the coherence gate; not otherwise consulted at runtime.
     FOUNDATION_RUN: Dict[str, bool] = Field(
@@ -453,7 +490,7 @@ class AppSettings(BaseSettings):
 
     # Encryption. Master key for user provider credentials, required in production.
     # Generate with: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-    ENCRYPTION_MASTER_KEY: str = Field(
+    ENCRYPTION_MASTER_KEY: Annotated[str, Generated(_fernet_key)] = Field(
         default="",
         description="Primary Fernet key — used to ENCRYPT user API key storage (REQUIRED in production)"
     )
@@ -527,7 +564,7 @@ class AppSettings(BaseSettings):
     REDIS_HOST: str = Field(validation_alias=AliasChoices("REDIS_HOST", AliasPath("deployment", "services", "redis", "host")), default="redis")
     REDIS_PORT: int = Field(validation_alias=AliasChoices("REDIS_PORT", AliasPath("deployment", "services", "redis", "port")), default=6379)
     REDIS_DB: int = Field(validation_alias=AliasChoices("REDIS_DB", AliasPath("deployment", "services", "redis", "db")), default=0)
-    REDIS_PASSWORD: Optional[str] = Field(default=None)
+    REDIS_PASSWORD: Annotated[Optional[str], Generated(_token)] = Field(default=None)
     # Optional: Override with full URL (takes precedence if set)
     REDIS_URL: Optional[str] = Field(validation_alias=AliasChoices("REDIS_URL", AliasPath("deployment", "services", "redis", "url")), default=None)
     
@@ -693,6 +730,16 @@ class AppSettings(BaseSettings):
             )
         return self
 
+    @classmethod
+    def generated(cls) -> Dict[str, Generated]:
+        """The secrets a deployment makes for itself, by field name."""
+        return {
+            name: marker
+            for name, field in cls.model_fields.items()
+            for marker in field.metadata
+            if isinstance(marker, Generated)
+        }
+
     @model_validator(mode="after")
     def _gate_secrets_are_real(self) -> Self:
         """Refuse to run on a shipped placeholder. Every environment.
@@ -701,17 +748,12 @@ class AppSettings(BaseSettings):
         standing between a database dump and every user's provider credentials.
         """
         placeholders = {"changethis", "app_user", "app_user_password", ""}
+        # Every Generated field. Redis among them: it is reachable from every
+        # container on the compose network and, in host mode, from anything on the box.
         offenders = [
-            name for name in (
-                "SECRET_KEY", "ENCRYPTION_MASTER_KEY", "POSTGRES_PASSWORD",
-                "FIRST_SUPERUSER", "FIRST_SUPERUSER_PASSWORD",
-            )
+            name for name in self.generated()
             if str(getattr(self, name, "") or "").strip().lower() in placeholders
         ]
-        # Redis is reachable from every container on the compose network and, in
-        # host mode, from anything on the box.
-        if str(self.REDIS_PASSWORD or "").strip().lower() in placeholders:
-            offenders.append("REDIS_PASSWORD")
         if offenders:
             raise ValueError(
                 "Unset or placeholder secrets: " + ", ".join(offenders) + ". "
@@ -721,4 +763,12 @@ class AppSettings(BaseSettings):
         return self
 
 
-settings = AppSettings()  # type: ignore
+settings: AppSettings
+
+
+def __getattr__(name: str) -> Any:
+    # built on first use, so AppSettings is importable before the secrets exist
+    if name == "settings":
+        globals()["settings"] = AppSettings()  # type: ignore
+        return globals()["settings"]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -109,3 +109,40 @@ class TestSettingsDefaults:
         assert s.deployment_capability_names == frozenset({
             "organize", "ingest", "compute", "delete", "setup"
         })
+
+
+# ═══════════════════════════════════════════════════
+# Generated secrets
+# ═══════════════════════════════════════════════════
+
+class TestGeneratedSecrets:
+
+    def test_provision_writes_what_is_missing_once(self, tmp_path, monkeypatch):
+        from app.cli.provision import provision
+
+        generated = set(AppSettings.generated())
+        for name in generated:
+            monkeypatch.delenv(name, raising=False)
+        env_file = tmp_path / "secrets.env"
+        env_file.write_text("FIRST_SUPERUSER=me@example.org")
+
+        assert set(provision(env_file)) == generated - {"FIRST_SUPERUSER"}
+        assert provision(env_file) == []
+        assert env_file.read_text().splitlines()[0] == "FIRST_SUPERUSER=me@example.org"
+
+    def test_generated_secrets_are_env_only(self):
+        from app.core.config import is_yaml_backed
+
+        fields = AppSettings.model_fields
+        assert not any(is_yaml_backed(fields[name]) for name in AppSettings.generated())
+
+    def test_gate_refuses_a_placeholder_in_any_generated_field(self):
+        for name in AppSettings.generated():
+            with pytest.raises(ValueError, match=name):
+                _settings(**{name: "changeThis"})
+
+    def test_worker_counts_keep_a_number_and_bound_auto(self):
+        s = _settings()
+        assert s._workers(3, 1, 2, 8) == 3
+        assert 2 <= s._workers("auto", 1, 2, 8) <= 8
+        assert 2 <= s._workers("auto", 2, 2, 6) <= 6
