@@ -2,6 +2,16 @@
 # secrets live in .env. both are managed by ./setup.sh.
 # what every block is for: see the index at the bottom of this file.
 
+# HQ-OS, the machine ./setup.sh os boots. nix definitions in .deployments/os
+
+os:
+  platform: docker                # docker | linux | mac -> linux and mac boot hq-os in place of the containers
+  dev: false                      # backend code from this checkout
+  autorestart: true
+  ram: ""                         # limit, e.g. 8G
+  disk: ""                        # limit, e.g. 50G
+  data: /srv/hq                   # state directory
+
 # General HQ stack identity
 
 stack:
@@ -208,6 +218,7 @@ foundation:
 
 # Whats in here
 #
+#   os                hq-os or docker, ram and disk limits, state directory
 #   stack             name, env, identity. renaming stack.name orphans your volumes
 #
 #   deployment

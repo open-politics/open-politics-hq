@@ -4020,7 +4020,7 @@ do_audit() {
 # usage and arg parsing
 
 usage() {
-  cat <<EOF
+  cat <<'EOF'
 HQ setup & operations.
 
   ./setup.sh                 dashboard — state, start/stop, logs, settings, secrets
@@ -4031,6 +4031,12 @@ HQ setup & operations.
   ./setup.sh logs [service]  tail the running stack (or: watch)
   ./setup.sh rotate          interactive rotate menu
   ./setup.sh rotate <target> --fernet | --postgres | --redis | --secret-key | --all
+
+  ./setup.sh os              hq-os: build or pull the image, boot it, print the link and the operator
+  ./setup.sh os account      your own email and password in place of the generated operator
+  ./setup.sh os open         the link, in a browser when there is one
+  ./setup.sh os plan | logs [backend|worker|frontend] | stop | remove
+                             os.platform linux in HQ.yml makes ./setup.sh itself hq-os
 
 Configuration is HQ.yml, not flags. Edit it and re-run, or use the dashboard.
 Secrets are .env. Both are written for you on first run.
@@ -4048,10 +4054,18 @@ Safe against a live deployment, safe to paste into a bug report, safe in CI.
 Exits 1 if anything is off.
 
 Once set up, plain docker compose works — COMPOSE_FILE, COMPOSE_PROFILES and
-COMPOSE_PROJECT_NAME are written into .env, so a bare \`docker compose up -d\`
+COMPOSE_PROJECT_NAME are written into .env, so a bare `docker compose up -d`
 picks up the same files, profiles and network mode as ./setup.sh would.
 EOF
 }
+
+# hq-os: `os` asks for it, os.platform linux or mac selects it. docker, or no os block, is the rest of this file
+if [[ "${1:-}" == os ]] || [[ "$(yget os.platform)" =~ ^(linux|mac)$ ]]; then
+  [[ "${1:-}" != os ]] || shift
+  source .deployments/os/machine.sh
+  os_main "$@"
+  exit 0
+fi
 
 if [[ $# -eq 0 ]]; then
   migrate_old_env_backups
