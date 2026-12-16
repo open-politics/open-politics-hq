@@ -27,8 +27,8 @@ positions and paints each node, and the way back to the documents behind it.
 
 Results are cached per ``(run, watermark, basis)``, like the overview's: a
 graph is minutes of work on a big run and nothing at all to reopen. One build
-per key and process, kept when it ends whether or not its stream is still
-there, and shelved for the host's other workers.
+per key and host, whichever worker is asked, kept when it ends whether or not
+its stream is still there.
 """
 from __future__ import annotations
 
@@ -36,6 +36,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import socket
 import time
 from typing import Any, Literal
 
@@ -51,10 +52,12 @@ from app.api.modules.graph.reading import collect, configure
 from app.api.modules.identity_infospace_user.access import Access, Requires
 from app.api.routes.overview import OverviewAsset
 from app.core import collector
-from app.core.db import engine
+from app.core.db import engine, reason
 from app.core.filters import MergeMap
 from app.core.recent import Recent
+from app.core.redis import get_redis
 from app.core.shelf import Shelf
+from app.core.tasks import lease
 
 logger = logging.getLogger(__name__)
 
@@ -78,8 +81,11 @@ _BUILDS: dict[tuple, tuple[float, asyncio.Task[str | None]]] = {}
 
 #: First looks: the newest annotations, this many, on a run at least
 #: ``LOOK_SHARE`` times as big — seconds of reading ahead of minutes.
-LOOKS = (250, 2_500)
+LOOKS = (250, 2_500, 25_000)
 LOOK_SHARE = 4
+
+#: How often a worker looks whether the one that is building is done.
+WAIT_SECONDS = 2.0
 
 
 class NetworkRequest(BaseModel):
@@ -160,17 +166,36 @@ async def _at_hand(key: tuple) -> str | None:
     return graph
 
 
+def _made(key: tuple, run: _Run, newest: int | None) -> str | None:
+    """The graph under ``key``, built here unless another worker of this host
+    is at it: then theirs, when it is done. Without Redis, built here."""
+    redis = get_redis()
+    try:
+        redis.ping()
+    except Exception:  # noqa: BLE001 — nobody to ask, so nobody to wait for
+        redis = None
+    name = f"network:{socket.gethostname()}:{hashlib.sha1(repr(key).encode()).hexdigest()}"
+    while (graph := _SHELF.get(key)) is None:
+        with lease(redis, name) as mine:
+            if mine:
+                graph = _SHELF.get(key) or run.network(newest)
+                if graph is not None:
+                    _SHELF.put(key, graph)
+                return graph
+        time.sleep(WAIT_SECONDS)
+    return graph
+
+
 def _build(key: tuple, run: _Run, newest: int | None) -> tuple[float, asyncio.Task[str | None]]:
     """The graph under ``key``: at hand, on its way here, or started now."""
     if key not in _BUILDS:
         async def build() -> str | None:
             try:
-                graph = await _at_hand(key)
+                graph = _CACHE.get(key)
                 if graph is None:
-                    graph = await asyncio.to_thread(run.network, newest)
+                    graph = await asyncio.to_thread(_made, key, run, newest)
                     if graph is not None:
                         _CACHE.put(key, graph)
-                        await asyncio.to_thread(_SHELF.put, key, graph)
                 return graph
             finally:
                 _BUILDS.pop(key, None)
@@ -249,7 +274,7 @@ async def network_stream(
         return
     except Exception as e:  # noqa: BLE001 — an SSE stream reports, it does not 500
         logger.exception("network stream failed for run %s", run_id)
-        yield ServerSentEvent(data={"detail": str(e)}, event="error")
+        yield ServerSentEvent(data={"detail": reason(e)}, event="error")
 
 
 # ─── Opening a selection ─────────────────────────────────────────────────────

@@ -9,7 +9,8 @@ was built:
 * reopening an unchanged run builds nothing and sends the same text;
 * a big run sends its newest annotations' graph first, the whole one last;
 * a stream that leaves mid-build does not stop the build, and what it built
-  is there for the next one.
+  is there for the next one;
+* workers asked for the same graph build it once between them.
 """
 from __future__ import annotations
 
@@ -19,14 +20,16 @@ import json
 import time
 import types
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from sqlalchemy.exc import OperationalError
 from sqlmodel import Session
 
 from app.api.routes import network as route
 from app.core import collector
 from app.core.config import settings
-from app.core.db import engine
+from app.core.db import engine, reason
 from app.tests.test_graph_stream import _annotation, _asset, _run, _schema_with
 from app.tests.test_network import CONTRACT, doc
 
@@ -133,6 +136,22 @@ def test_a_build_outlives_the_stream_that_asked():
     assert builds == [None]
 
 
+def test_workers_build_a_graph_once_between_them(monkeypatch):
+    monkeypatch.setattr(route, "WAIT_SECONDS", 0.05)
+    builds = []
+
+    def network(newest):
+        builds.append(newest)
+        time.sleep(0.5)
+        return "graph"
+
+    # `_made` is what each process runs: nothing of `_CACHE` or `_BUILDS` in it.
+    run, key = types.SimpleNamespace(network=network), ("once", uuid.uuid4().hex)
+    with ThreadPoolExecutor(3) as workers:
+        assert list(workers.map(lambda _: route._made(key, run, None), range(3))) == ["graph"] * 3
+    assert builds == [None]
+
+
 def test_the_collector_is_given_back_by_the_last_to_leave():
     usual = gc.get_threshold()
     with collector.held():
@@ -140,3 +159,11 @@ def test_the_collector_is_given_back_by_the_last_to_leave():
             pass
         assert gc.get_threshold()[2] > 1_000_000
     assert gc.get_threshold() == usual
+
+
+def test_an_error_names_its_reason_and_keeps_the_statement_to_itself():
+    lost = OperationalError("SELECT value FROM annotation", {"ids": [1, 2]}, Exception(
+        "server closed the connection unexpectedly\n\tThis probably means the server terminated abnormally"))
+    assert reason(lost) == "server closed the connection unexpectedly"
+    assert reason(ValueError("no such field")) == "no such field"
+    assert reason(MemoryError()) == "MemoryError"

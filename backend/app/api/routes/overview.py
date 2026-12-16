@@ -41,7 +41,7 @@ from app.api.modules.annotation import live
 from app.api.modules.annotation import overview as ov
 from app.api.modules.annotation.bindings import Pick
 from app.api.modules.identity_infospace_user.access import Access, Requires
-from app.core.db import engine
+from app.core.db import engine, reason
 from app.core.filters import MergeMap
 from app.core.recent import Recent
 
@@ -213,7 +213,7 @@ async def overview_stream(
         return
     except Exception as e:  # noqa: BLE001 — an SSE stream reports, it does not 500
         logger.exception("overview stream failed for run %s", run_id)
-        yield ServerSentEvent(data={"detail": str(e)}, event="error")
+        yield ServerSentEvent(data={"detail": reason(e)}, event="error")
 
 
 # ─── Drill-down ─────────────────────────────────────────────────────────────

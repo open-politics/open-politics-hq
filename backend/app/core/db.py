@@ -18,6 +18,14 @@ engine = create_engine(
 )
 
 
+def reason(e: BaseException) -> str:
+    """What went wrong, for someone who is not reading the log. SQLAlchemy
+    prints the statement and its values behind the database's own words;
+    neither belongs in a browser, and together they bury the reason."""
+    said = str(getattr(e, "orig", None) or e).strip()
+    return said.splitlines()[0] if said else type(e).__name__
+
+
 @contextmanager
 def tolerated(session: Session, what: str) -> Iterator[None]:
     """A block that may fail without costing the caller — a probe, a census,
