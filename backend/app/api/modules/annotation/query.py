@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Literal
 
@@ -36,6 +37,7 @@ from app.core.filters import (
     FilterSet,
     MergeMap,
     condition_sql,
+    jsonb_accessor,
     jsonb_scalar_accessor,
     NUMBER_PATTERN,
     jsonb_value_accessor,
@@ -304,6 +306,14 @@ ResultsPage.model_rebuild()
 # Builder
 # ---------------------------------------------------------------------------
 
+def _annotation_columns() -> str:
+    """Every ``annotation`` column but ``value``, read off the model so the
+    scan's CTE can never drift from the table it stands in for."""
+    from app.api.modules.annotation.models import Annotation
+
+    return ", ".join(c.name for c in Annotation.__table__.columns if c.name != "value")
+
+
 def _guarded_number(acc: str) -> str:
     """``acc`` as a float where it reads as a number, NULL where it does not —
     a value that is not a number is absent, never an error. The pattern is the
@@ -359,18 +369,6 @@ class AnnotationQuery:
     def assets(self, asset_ids: list[int]) -> AnnotationQuery:
         self._asset_ids = asset_ids
         return self
-
-    def newest(self, n: int) -> AnnotationQuery:
-        """Narrow to the assets behind the ``n`` newest annotations: a first
-        look at a run too big to read whole before showing anything."""
-        clauses, params = self._base_where(include_cursor=False)
-        rows = self._session.execute(text(f"""
-            SELECT DISTINCT latest.asset_id FROM (
-                SELECT a.asset_id FROM annotation a WHERE {' AND '.join(clauses)}
-                ORDER BY a.seq DESC NULLS LAST, a.id DESC LIMIT :newest
-            ) latest
-        """), {**params, "newest": n})
-        return self.assets([r.asset_id for r in rows])
 
     def filter(self, fs: FilterSet) -> AnnotationQuery:
         self._conditions.extend(fs.conditions)
@@ -482,6 +480,7 @@ class AnnotationQuery:
         annotation_alias: str = "a",
         element_alias: str | None = None,
         active_explosion: str | None = None,
+        param_prefix: str = "",
     ) -> None:
         """Compile FieldConditions into SQL and append to clauses/params.
 
@@ -506,7 +505,7 @@ class AnnotationQuery:
 
         for i, cond in enumerate(self._conditions):
             ep = parse_explosion(cond.path)
-            prefix = f"fc{i}"
+            prefix = f"{param_prefix}fc{i}"
 
             if ep.is_exploded and element_alias and ep.array_field == active_explosion:
                 # Element-level condition on the active lateral-joined array.
@@ -1552,6 +1551,117 @@ class AnnotationQuery:
         if top_n_edges is not None:
             edges = edges[:top_n_edges]
         return GraphResult(nodes=nodes, edges=edges)
+
+    # ------------------------------------------------------------------
+    # Materialization: scan() — sections' elements, the run read once
+    # ------------------------------------------------------------------
+
+    def scan(
+        self,
+        sections: Sequence[str],
+        *,
+        where: Sequence[tuple[list[str], dict[str, Any]]] = (),
+        root: Mapping[str, str] | None = None,
+        window: int = 500,
+    ) -> Iterator[tuple[dict[int, tuple[Any, Any, dict[str, Any]]], list[tuple[int, int, int, Any]]]]:
+        """Every element of several array sections, whole — the run read once.
+
+        One statement per window of annotations, newest first. Each value is
+        brought into memory once and fanned out to every section, so reading
+        thirteen sections costs one pass, not thirteen. Yields, per window::
+
+            docs   {annotation id: (asset id, the asset's own time, {name: text})}
+            rows   [(section index, annotation id, ordinality, element)]
+                   in (annotation DESC, section, ordinality) order
+
+        **Filtering pushes down; nothing else is selected.** The query's
+        conditions compile per section (on the element where they address this
+        section's array, by EXISTS where they address another), and ``where``
+        adds a caller's own element predicates per section. What a row *says* —
+        which key is the actor, which the date — is read off the element by
+        whoever holds the declaration, not spelled into a SELECT list here.
+
+        ``root`` names annotation-level paths to read as text, once per
+        annotation, across the three storage conventions.
+        """
+        params: dict[str, Any] = {}
+        arms: list[str] = []
+        for k, path in enumerate(sections):
+            clauses: list[str] = []
+            self._apply_conditions(
+                clauses, params, element_alias="elem", active_explosion=path,
+                param_prefix=f"s{k}_",
+            )
+            if k < len(where):
+                clauses.extend(where[k][0])
+                params.update(where[k][1])
+            arr, p = jsonb_value_accessor("a.value", path, param_name=f"scan_arr{k}")
+            params.update(p)
+            arms.append(
+                f"SELECT {k} AS arm, elem_idx.ord, elem_idx.elem "
+                f"FROM jsonb_array_elements({safe_array_elements(arr)}) "
+                f"WITH ORDINALITY AS elem_idx(elem, ord)"
+                + (f" WHERE {' AND '.join(clauses)}" if clauses else "")
+            )
+        named: list[str] = []
+        for j, (name, path) in enumerate((root or {}).items()):
+            acc, p = jsonb_accessor("a.value", path, param_name=f"scan_root{j}")
+            params.update(p)
+            named.append(f"'{name}', {acc}")
+        doc = f"jsonb_build_object({', '.join(named)})" if named else "NULL::jsonb"
+
+        base, base_params = self._base_where(include_cursor=False)
+        params.update(base_params)
+        # `a` is the window's annotations, each value decompressed ONCE: a
+        # TOASTed jsonb is decompressed again at every reference, and
+        # `|| '{}'` forces a detoasted in-memory copy. The CTE keeps the
+        # table's name and columns, so no condition needs to know.
+        statement = f"""
+            WITH a AS MATERIALIZED (
+                SELECT {_annotation_columns()},
+                       CASE WHEN jsonb_typeof(value) = 'object'
+                            THEN value || '{{}}'::jsonb ELSE value END AS value
+                FROM annotation WHERE id = ANY(:scan_page)
+            )
+            SELECT a.id, x.arm, x.ord, x.elem,
+                   CASE WHEN x.arm < 0 THEN a.asset_id END AS asset_id,
+                   CASE WHEN x.arm < 0 THEN ast.event_timestamp END AS asset_time
+            FROM a
+            LEFT JOIN asset ast ON ast.id = a.asset_id
+            CROSS JOIN LATERAL (
+                SELECT -1 AS arm, 0::bigint AS ord, {doc} AS elem
+                {''.join(f" UNION ALL {arm}" for arm in arms)}
+            ) AS x
+            WHERE {' AND '.join(base)}
+        """
+        pages = text(f"""
+            SELECT a.id FROM annotation a
+            WHERE {' AND '.join(base)} AND (CAST(:scan_before AS bigint) IS NULL OR a.id < :scan_before)
+            ORDER BY a.id DESC LIMIT :scan_window
+        """)
+        before: int | None = None
+        size = max(1, window // 10)         # the first rows come soon, then windows grow
+        while True:
+            page = [r[0] for r in self._session.exec(pages.bindparams(
+                **base_params, scan_before=before, scan_window=size)).all()]
+            if not page:
+                return
+            docs: dict[int, tuple[Any, Any, dict[str, Any]]] = {}
+            rows: list[tuple[int, int, int, Any]] = []
+            for ann, arm, ord_, elem, asset_id, asset_time in self._session.exec(
+                text(statement).bindparams(**params, scan_page=page)
+            ).all():
+                if arm < 0:
+                    docs[ann] = (asset_id, asset_time, elem or {})
+                else:
+                    rows.append((arm, ann, ord_, elem))
+            # Ordered here, on three integers, rather than by Postgres on the
+            # elements themselves — a window of them outgrows ``work_mem``.
+            rows.sort(key=lambda row: (-row[1], row[0], row[2]))
+            yield docs, rows
+            if len(page) < size:
+                return
+            before, size = page[-1], min(2 * size, window)
 
     # ------------------------------------------------------------------
     # Materialization 4: distinct_values()

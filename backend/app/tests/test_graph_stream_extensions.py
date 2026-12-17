@@ -453,9 +453,9 @@ class _StubSource:
         self.null_policy = cfg.get("null_policy", "skip")
         self.dedup = cfg.get("dedup", "exact")
 
-    async def windows(self, chunk_size):
+    def windows(self, size):
         for w in self._windows:
-            yield w
+            yield len(w), w
 
 
 def _occurrence_atoms():
@@ -465,23 +465,22 @@ def _occurrence_atoms():
     participants inherit nothing from the row they appear in, which is what
     stops one payment's date smearing across everyone named in it.
     """
-    from app.api.modules.graph.stream import NodeRow, TripletRow
+    from app.api.modules.graph.stream import Facts, NodeRow, TripletRow
 
     occurrence = NodeRow(
         annotation_id=1, name="1:obs:1", type="Payment",
-        properties={"_is_occurrence": True, "_node_group_subj": "Payment",
-                    "_node_group_obj": "Payment", "_t0": "2020-01-01"},
+        facts=Facts(occurrence=True, group="Payment", t0="2020-01-01"),
         source_path="obs[*]", role=None,
     )
     role_edge = TripletRow(
         annotation_id=1, subject_name="1:obs:1", subject_type="Payment",
         predicate="payer", object_name="Alice", object_type="Person",
-        properties={}, source_path="obs[*]",
+        source_path="obs[*]",
         subject_role=None, object_role="payer",
     )
     roster = NodeRow(
         annotation_id=1, name="Alice", type="Person",
-        properties={"_node_group_subj": "Germany"},
+        facts=Facts(group="Germany"),
         source_path="actors[*]", role="actor",
     )
     return occurrence, role_edge, roster
@@ -552,23 +551,23 @@ def test_document_supplied_id_still_links_when_a_label_is_set(db):
     points at. The typeless fold then had nothing to match, and the evidence
     edge landed on a phantom node beside the occurrence it grounds.
     """
-    from app.api.modules.graph.stream import NodeRow, TripletRow, stream_graph
+    from app.api.modules.graph.stream import Facts, NodeRow, TripletRow, stream_graph
 
     transfer = NodeRow(
         annotation_id=1, name="TX-1", type="Transfer",
-        properties={"_is_occurrence": True, "_node_label": "EUR 4m"},
+        facts=Facts(occurrence=True, label="EUR 4m"),
         source_path="document.transfers[*]", role=None,
     )
     evidence = NodeRow(
         annotation_id=1, name="EX-4", type="Evidence",
-        properties={"_is_occurrence": True, "_node_label": "he paid it himself"},
+        facts=Facts(occurrence=True, label="he paid it himself"),
         source_path="document.evidence[*]", role=None,
     )
     # `supports` is typeless — the archetype it grounds is not knowable here.
     supports = TripletRow(
         annotation_id=1, subject_name="EX-4", subject_type="Evidence",
         predicate="supports", object_name="TX-1", object_type="",
-        properties={}, source_path="document.evidence[*]",
+        source_path="document.evidence[*]",
         subject_role=None, object_role="supports",
     )
 
@@ -605,17 +604,16 @@ def test_document_rung_places_and_dates_what_it_mentions(db):
     **fallback** — ``t0`` is single-valued, so unioning the document's date in
     would stretch every node to it and make the slider lie.
     """
-    from app.api.modules.graph.stream import NodeRow, stream_graph
+    from app.api.modules.graph.stream import Facts, NodeRow, stream_graph
 
     dated = NodeRow(
         annotation_id=7, name="Meeting-1", type="Encounter",
-        properties={"_is_occurrence": True, "_t0": "2014-06-02",
-                    "_place": "Valletta"},
+        facts=Facts(occurrence=True, t0="2014-06-02", place="Valletta"),
         source_path="document.encounters[*]", role=None,
     )
     undated = NodeRow(
         annotation_id=7, name="Acme Ltd", type="Organization",
-        properties={}, source_path="document.actors[*]", role="actor",
+        source_path="document.actors[*]", role="actor",
     )
 
     class _WithDoc(_StubSource):
@@ -649,7 +647,7 @@ def test_document_rung_never_places_an_interest(db):
 
     interest = NodeRow(
         annotation_id=7, name="opacity", type="Interest",
-        properties={}, source_path="document.interests[*]", role=None,
+        source_path="document.interests[*]", role=None,
     )
 
     class _WithDoc(_StubSource):
@@ -677,26 +675,26 @@ def test_occurrence_carries_its_forwarded_properties(db):
     modality never reached the client at all, leaving a denial to render
     exactly like an assertion.
     """
-    from app.api.modules.graph.stream import NodeRow, TripletRow, stream_graph
+    from app.api.modules.graph.stream import Facts, NodeRow, TripletRow, stream_graph
 
     statement = NodeRow(
         annotation_id=3, name="ST-1", type="Statement",
-        properties={
-            "_is_occurrence": True,
-            "_node_label": "He never visited the island",
-            "_t0": "2016-05-03",
-            "fp__modality": "denies",
-            "_inline_justification": {
+        facts=Facts(
+            occurrence=True,
+            label="He never visited the island",
+            t0="2016-05-03",
+            properties={"modality": "denies"},
+            evidence={
                 "reasoning": "witness answered in the negative",
                 "text_spans": [{"text_snippet": "I did not."}],
             },
-        },
+        ),
         source_path="document.statements[*]", role=None,
     )
     speaker = TripletRow(
         annotation_id=3, subject_name="ST-1", subject_type="Statement",
         predicate="speaker", object_name="A Witness", object_type="Person",
-        properties={}, source_path="document.statements[*]",
+        source_path="document.statements[*]",
         subject_role=None, object_role="speaker",
     )
 
@@ -735,23 +733,23 @@ def test_a_citation_merges_onto_the_exhibit_it_names(db, order):
     the label is extraction. Both sides land on ``name + type``, so the graph
     is the same and nothing had to be remembered.
     """
-    from app.api.modules.graph.stream import NodeRow, TripletRow, stream_graph
+    from app.api.modules.graph.stream import Facts, NodeRow, TripletRow, stream_graph
 
     statement = NodeRow(
         annotation_id=1, name="1:statements:1", type="Statement",
-        properties={"_is_occurrence": True, "_node_label": "He never visited"},
+        facts=Facts(occurrence=True, label="He never visited"),
         source_path="document.statements[*]", role=None,
     )
     cites = TripletRow(
         annotation_id=1, subject_name="1:statements:1", subject_type="Statement",
         predicate="cites", object_name="Exhibit C", object_type="Evidence",
-        properties={}, source_path="document.statements[*]",
+        source_path="document.statements[*]",
         subject_role=None, object_role="cites",
     )
     exhibit = NodeRow(
         annotation_id=1, name="Exhibit C", type="Evidence",
-        properties={"_is_occurrence": True, "_node_label": "I did not.",
-                    "fp__stance": "contradicts", "fp__locator": "p. 14"},
+        facts=Facts(occurrence=True, label="I did not.",
+                    properties={"stance": "contradicts", "locator": "p. 14"}),
         source_path="document.evidence[*]", role=None,
     )
     window = ([statement, cites, exhibit] if order == "citing_row_first"
@@ -792,15 +790,15 @@ def test_an_about_self_row_can_mint_an_entity(db):
     Without this, ``kind:`` reported which array a row landed in: "show me
     everything that happened" returned documents alongside the acts they ground.
     """
-    from app.api.modules.graph.stream import NodeRow, stream_graph
+    from app.api.modules.graph.stream import Facts, NodeRow, stream_graph
 
     act = NodeRow(
         annotation_id=1, name="1:obs:1", type="Payment",
-        properties={"_is_occurrence": True}, source_path="obs[*]", role=None,
+        facts=Facts(occurrence=True), source_path="obs[*]", role=None,
     )
     exhibit = NodeRow(
         annotation_id=1, name="Exhibit C", type="Evidence",
-        properties={},                       # node_kind="entity" → no marker
+        # node_kind="entity" → not an occurrence
         source_path="evidence[*]", role=None,
     )
 

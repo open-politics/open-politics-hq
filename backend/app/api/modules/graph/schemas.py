@@ -1,5 +1,6 @@
 """Graph domain Pydantic schemas for API responses and OpenAPI generation."""
 
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
 
@@ -42,8 +43,14 @@ class NodePlace(BaseModel):
     model_config = ConfigDict(frozen=True, populate_by_name=True)
 
 
-class GraphNodeData(BaseModel):
+@dataclass(slots=True, kw_only=True)
+class GraphNodeData:
     """One node in a graph projection (entity with frequency).
+
+    A plain record, like :class:`GraphEdgeData`, and for the same reason: a run
+    reads into hundreds of thousands of these, built by the engine from values
+    it has already read — not parsed from input. Validating each one again cost
+    more than aggregating the run did. The API validates where data enters.
 
     ``entity_id`` scaffolds a curation overlay — populated once a triplet has
     been resolved to an ``Entity`` row. Null in ephemeral (uncurated) graphs.
@@ -77,7 +84,7 @@ class GraphNodeData(BaseModel):
     #: **Not a measurement.** A model-emitted scale is uncalibrated and not
     #: comparable across documents, so it ranks within a run and nothing more.
     magnitude: float | None = None
-    source_annotation_ids: list[int] = Field(default_factory=list)
+    source_annotation_ids: list[int] = field(default_factory=list)
     entity_id: int | None = None
     group_value: str | list[str] | dict[str, float] | None = None
     """Clustering key — **presentation**. A scalar is one label; a list is
@@ -125,7 +132,7 @@ class GraphNodeData(BaseModel):
     (``{via: 340, employer: 12}``), and cosining two of those produces a
     confident number about nothing. One slot, two meanings, three consumers —
     so the meanings get a field each."""
-    properties: dict[str, Any] = Field(default_factory=dict)
+    properties: dict[str, Any] = field(default_factory=dict)
     # ── Time ──
     # Existence interval, unioned across every atom that named this node.
     # ``t1 = None`` with a ``t0`` present means open-ended — the node exists
@@ -148,7 +155,7 @@ class GraphNodeData(BaseModel):
     #: Every place this node is, with its interval, kind and ladder rung.
     #: ``place``/``lat``/``lon`` above mirror the first entry so callers written
     #: against the scalar shape keep working.
-    places: list[NodePlace] = Field(default_factory=list)
+    places: list[NodePlace] = field(default_factory=list)
     #: Geo anchor, joined from ``CanonEntry.properties.coords`` when the name
     #: resolves in the run's canon. Null for nodes that never geocoded.
     lat: float | None = None
@@ -156,13 +163,14 @@ class GraphNodeData(BaseModel):
     # ── Provenance ──
     #: Which projections produced this node — lets a panel split or unify by
     #: field the way ``GraphEdge.source_field_path`` does for curated edges.
-    source_paths: list[str] = Field(default_factory=list)
+    source_paths: list[str] = field(default_factory=list)
     #: Role labels this node appeared under ("speaker", "subject", …).
-    roles: list[str] = Field(default_factory=list)
-    evidence: list[dict[str, Any]] = Field(default_factory=list)
+    roles: list[str] = field(default_factory=list)
+    evidence: list[dict[str, Any]] = field(default_factory=list)
 
 
-class GraphEdgeData(BaseModel):
+@dataclass(slots=True, kw_only=True)
+class GraphEdgeData:
     """One edge in a graph projection (source → target via predicate).
 
     ``computed_weight`` is the panel's ``edge_weight_mode`` result (may differ
@@ -204,8 +212,8 @@ class GraphEdgeData(BaseModel):
     weight: int
     computed_weight: float | None = None
     group_value: str | None = None
-    properties: dict[str, Any] = Field(default_factory=dict)
-    evidence: list[dict[str, Any]] = Field(default_factory=list)
+    properties: dict[str, Any] = field(default_factory=dict)
+    evidence: list[dict[str, Any]] = field(default_factory=list)
     #: Existence interval, unioned across contributing atoms. ``t1 = None``
     #: with ``t0`` set means open-ended (a bare timestamp: from here onward).
     #: This is what pops an edge in and out of the graph on the time slider.
@@ -216,14 +224,14 @@ class GraphEdgeData(BaseModel):
     a0: str | None = None
     a1: str | None = None
     #: Which projections contributed to this edge.
-    source_paths: list[str] = Field(default_factory=list)
+    source_paths: list[str] = field(default_factory=list)
     #: Which annotations contributed to this edge — the same provenance
     #: ``GraphNodeData`` carries, on the other half of the graph. Without it a
     #: reader wanting "which documents produced this edge" has to re-match the
     #: edge against raw annotation payloads by ``(subject, predicate, object)``
     #: label, which only works for one legacy schema shape and silently returns
     #: nothing for every other. The slot has held this set the whole time.
-    source_annotation_ids: list[int] = Field(default_factory=list)
+    source_annotation_ids: list[int] = field(default_factory=list)
 
 
 class GraphResultData(BaseModel):

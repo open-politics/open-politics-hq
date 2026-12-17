@@ -24,8 +24,9 @@ import json
 import re
 import logging
 from collections import defaultdict
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Iterable, Literal, Protocol, runtime_checkable
+from typing import Any, AsyncIterator, Iterable, Iterator, Literal, Protocol, runtime_checkable
 
 from sqlalchemy import text
 from sqlmodel import Session
@@ -40,6 +41,7 @@ from app.api.modules.annotation.schema_map import (
     PREDICATE_KEYS,
     SUBJECT_NAME_KEYS,
 )
+from app.api.modules.graph.places import name_key, resolve_places
 from app.api.modules.graph.schemas import (
     GraphChunkData as GraphChunk,
     GraphEdgeData as GraphEdge,
@@ -56,56 +58,194 @@ from app.core.filters import (
 logger = logging.getLogger(__name__)
 
 
-class _Row:
-    """One projection row, whose unselected columns read as ``None``.
+# ─── What a row says ────────────────────────────────────────────────────────
 
-    A projection selects only what it binds, so the readers ask for columns
-    that may not exist — ``getattr(row, "t0", None)``. A SQLAlchemy ``Row``
-    answers a missing name by building, formatting and raising an exception
-    before the default applies: a fifth of a large graph's whole build went
-    there. Copying the mapping once per row makes the miss a dict lookup.
+
+_ISO_LEAD = re.compile(r"^\s*\d{4}[-/.]\d")
+
+
+def _as_ts(v: Any) -> str | None:
+    """A timestamp string we're willing to compare, or None.
+
+    Gate mirrors ``AnnotationQuery._safe_timestamptz_sql``: a leading 4-digit
+    year plus a separator. Extracted date fields are free text, so prose and
+    ``<UNKNOWN>`` sentinels have to fall out rather than poison a min/max.
+    Comparison is lexicographic, which is chronological for ISO-8601 — the
+    format structured date extraction emits.
+    """
+    if not isinstance(v, str):
+        return None
+    s = v.strip()
+    return s if s and _ISO_LEAD.match(s) else None
+
+
+Span = tuple[str | None, str | None, bool]
+"""``(lo, hi, open)`` over ISO strings. Open means "from ``lo`` onward" — the
+*only a timestamp* case — and is why an emitted end can be ``None``."""
+
+
+def _span(lo: Any, hi: Any) -> Span | None:
+    """The interval one row states, if it states one. ``start`` + ``end`` is
+    closed; a bare ``at`` says when something began, not how long it lasted."""
+    a, b = _as_ts(lo), _as_ts(hi)
+    if a is None and b is None:
+        return None
+    return a, b, b is None
+
+
+def _widen(span: Span | None, other: Span | None) -> Span | None:
+    """The union of two spans. An open end is absorbing: "from A onward" joined
+    with ``[B, C]`` is "from min(A, B) onward"."""
+    if span is None or other is None:
+        return span or other
+    lo, hi, is_open = span
+    a, b, b_open = other
+    if a is not None and (lo is None or a < lo):
+        lo = a
+    if b is not None and (hi is None or b > hi):
+        hi = b
+    return lo, hi, is_open or b_open
+
+
+def _ends(span: Span | None) -> tuple[str | None, str | None]:
+    """A span as the ``(t0, t1)`` the wire carries."""
+    if span is None:
+        return None, None
+    lo, hi, is_open = span
+    return lo, None if is_open else hi
+
+
+class Facts:
+    """What one row says about the thing it describes — when it holds, where it
+    is, how much, on what grounds, how it reads.
+
+    Read **once per row** and shared by every atom the row fans into, so each
+    slot they touch absorbs the same facts. Its arguments are a projection's
+    bindings, under the names a projection gives them.
     """
 
-    __slots__ = ("_values",)
+    __slots__ = (
+        "span", "activity", "places", "magnitude", "evidence", "evidence_key",
+        "label", "occurrence", "properties", "edge_group", "group",
+    )
 
-    def __init__(self, values: Any) -> None:
-        self._values = dict(values)
+    def __init__(
+        self,
+        *,
+        t0: Any = None,
+        t1: Any = None,
+        act0: Any = None,
+        act1: Any = None,
+        place: Any = None,
+        place_to: Any = None,
+        place_kind: Any = None,
+        place_source: str = "row",
+        magnitude: float | None = None,
+        evidence: dict[str, Any] | None = None,
+        label: str | None = None,
+        occurrence: bool = False,
+        properties: Mapping[str, Any] | None = None,
+        edge_group: Any = None,
+        group: Any = None,
+        interned: dict[tuple, NodePlace] | None = None,
+    ) -> None:
+        self.span = _span(t0, t1)
+        self.activity = _span(act0, act1)
+        # ── Places accumulate; they do not overwrite ────────────────────────
+        #
+        # A node's location is a *list*, because that is what the world is: a
+        # company holds a registered office, a head office and a tax residence
+        # at the same time, in three countries, each over its own interval.
+        # First-seen-wins gives one right answer and several wrong ones, and
+        # makes a redomiciliation invisible.
+        #
+        # A place with both ends is a trajectory — the row is at neither, it
+        # spans them, and the renderer needs both to draw the arc.
+        #
+        # ``place_source`` is the rung of the place ladder the row speaks from:
+        # a stated site ("the meeting was in Valletta") outranks a seat ("the
+        # company is registered there"), and both must stay distinguishable
+        # downstream.
+        stated: list[tuple[tuple, NodePlace]] = []
+        if place or place_to:
+            lo, hi = (self.span[0], self.span[1]) if self.span else (None, None)
+            kind = str(place_kind) if place_kind else None
+            for raw, end in ((place, "from" if place_to else None), (place_to, "to")):
+                if not raw:
+                    continue
+                key = (str(raw), lo, hi, kind, place_source, end)
+                claim = interned.get(key) if interned is not None else None
+                if claim is None:
+                    # One object per distinct claim, shared by every node that
+                    # carries it — a NodePlace is frozen, so sharing is safe.
+                    claim = NodePlace(**{
+                        "place": key[0], "from": lo, "to": hi,
+                        "kind": kind, "source": place_source, "end": end,
+                    })
+                    if interned is not None:
+                        interned[key] = claim
+                stated.append((key, claim))
+        self.places = tuple(stated)
+        # Magnitude is what the document said this act was worth. Kept apart
+        # from ``frequency`` (how often we saw it) because they answer
+        # different questions and conflating them is how "mentioned a lot"
+        # starts looking like "large".
+        self.magnitude = magnitude
+        if isinstance(evidence, dict) and evidence:
+            self.evidence = evidence
+            # What two rows citing the same grounds have in common.
+            try:
+                self.evidence_key: Any = json.dumps(evidence, sort_keys=True, default=str)
+            except (TypeError, ValueError):
+                self.evidence_key = id(evidence)
+        else:
+            self.evidence = self.evidence_key = None
+        self.label = label or None
+        self.occurrence = bool(occurrence)
+        # The row's forwarded fields, in the order it declares them.
+        self.properties = tuple(
+            (name, value) for name, value in properties.items() if value is not None
+        ) if properties else ()
+        self.edge_group = edge_group
+        self.group = group
 
-    def __getattr__(self, name: str) -> Any:
-        return self._values.get(name)
+    def for_edges(self) -> Facts:
+        """What the role edges of an ``about: self`` row carry of it.
+
+        **Participants inherit nothing** — handing every atom the same facts
+        is what smeared one row's date across everyone named in it, so a
+        person's interval became the union of every act they ever appeared in.
+
+        With one exception, and it is not a leak: the row's group and its
+        forwarded fields describe the ROW — ``modality``, ``kind``,
+        ``currency`` — and every role edge of one row belongs to that row. An
+        edge out of a ``denied`` statement is a denied edge; withholding that
+        is how a denial paints exactly like an assertion. The distinction is
+        whose fact it is, not where it is convenient to put it.
+        """
+        if self.edge_group is None and not self.properties:
+            return _NOTHING
+        out = Facts()
+        out.edge_group, out.properties = self.edge_group, self.properties
+        return out
 
 
-def _annotation_columns() -> str:
-    """Every ``annotation`` column but ``value``, read off the model so the
-    windowed projection's CTE (see ``AnnotationGraphSource._project``) can
-    never drift from the table it stands in for."""
-    from app.api.modules.annotation.models import Annotation
-
-    return ", ".join(c.name for c in Annotation.__table__.columns if c.name != "value")
+_NOTHING = Facts()
 
 
 # ─── Row shape ──────────────────────────────────────────────────────────────
 
 
-@dataclass
+@dataclass(slots=True)
 class TripletRow:
     """One edge atom as seen by a source's window iterator.
 
     Sources normalize their rows into this shape; ``stream_graph`` accumulates
     them without caring which backend produced them.
 
-    The ``properties`` bag carries optional per-row values extracted from the
-    row or annotation context (forward-property values, group-by values,
-    edge-weight source). Keys used by ``stream_graph``:
-
-    - ``_edge_weight_raw`` (float | None): raw value of ``edge_weight_field``
-    - ``_edge_group`` (str | None): ``edge_group_by`` value (becomes part of edge key)
-    - ``_node_group_subj`` / ``_node_group_obj`` (str | None): ``node_group_by``
-      values for subject / object (first-seen per node wins)
-    - ``_inline_justification`` (dict): per-atom evidence payload
-    - ``_t0`` / ``_t1`` (str | None): the interval this atom exists over
-    - ``_place`` (str | None): location string for the geo anchor
-    - ``fp__<field>`` (Any): forward-property raw values, one per field
+    ``facts`` is what the row says about the relationship — its interval, its
+    grounds, its magnitude, its forwarded fields and group (:class:`Facts`).
+    Every atom of one row shares one.
 
     ``source_path`` records which projection produced the atom, so panels can
     split or unify by field the way ``GraphEdge.source_field_path`` already
@@ -119,13 +259,13 @@ class TripletRow:
     object_name: str
     object_type: str
     weight: int = 1
-    properties: dict[str, Any] = field(default_factory=dict)
+    facts: Facts = _NOTHING
     source_path: str | None = None
     subject_role: str | None = None
     object_role: str | None = None
 
 
-@dataclass
+@dataclass(slots=True)
 class NodeRow:
     """One node atom — an entity mention that carries no relationship.
 
@@ -138,7 +278,7 @@ class NodeRow:
     annotation_id: int
     name: str
     type: str
-    properties: dict[str, Any] = field(default_factory=dict)
+    facts: Facts = _NOTHING
     source_path: str | None = None
     role: str | None = None
 
@@ -155,8 +295,9 @@ GraphAtom = TripletRow | NodeRow
 class GraphSource(Protocol):
     """Iterator shape that ``stream_graph`` consumes."""
 
-    async def windows(self, chunk_size: int) -> AsyncIterator[list[GraphAtom]]:
-        """Yield successive windows of graph atoms until the source is exhausted."""
+    def windows(self, size: int) -> Iterator[tuple[int, list[GraphAtom]]]:
+        """Read the source a window at a time: how many of its rows went into
+        each, and their atoms."""
         ...
 
 
@@ -241,6 +382,9 @@ class AnnotationGraphSource:
     _resolved: bool = field(default=False, repr=False)
     """Latch for :meth:`_resolve`. Role inference reads the DB, so it happens
     once per source at read time rather than per projection."""
+    _places: dict[tuple, NodePlace] = field(default_factory=dict, repr=False)
+    """One :class:`NodePlace` per distinct place claim read so far, shared by
+    every node that carries it."""
 
     def _schema_map(self) -> Any:
         """A :class:`SchemaMap` over every contract in the query's scope.
@@ -344,8 +488,8 @@ class AnnotationGraphSource:
         This used to run only when ``projections`` was empty *and*
         ``triplet_field`` was set, so a UI-authored projection — which
         deliberately ships ``nodes: []`` meaning "infer from the schema" —
-        reached ``_project``, found no roles, and was skipped entirely. Every
-        projection authored in the picker produced zero atoms.
+        was read with no roles and skipped entirely. Every projection authored
+        in the picker produced zero atoms.
         """
         from app.api.modules.annotation.panel_config import (
             GraphConfig,
@@ -363,300 +507,318 @@ class AnnotationGraphSource:
         )
         self.projections = resolve_projections(cfg, smap=self._schema_map())
 
-    async def windows(self, chunk_size: int) -> AsyncIterator[list[GraphAtom]]:
-        """Walk every projection, yielding node and edge atoms.
+    def windows(self, size: int) -> Iterator[tuple[int, list[GraphAtom]]]:
+        """Read the run once, a window of annotations at a time.
 
-        Projections run **sequentially**, each with its own LATERAL and its own
-        tuple cursor. Sequential is trivially correct because ``stream_graph``'s
-        aggregation is order-independent — so no cross-projection cursor
-        machinery is needed, and one projection's shape can't constrain
-        another's.
+        Every projection is an arm of one scan (:meth:`AnnotationQuery.scan`),
+        so a window is a slice of **whole annotations** — all their sections
+        together, newest first — and the run's values are read once however
+        many projections there are. The scan says which rows; what each row
+        says is read here, off the element, by :meth:`_reader`.
         """
         from app.api.modules.annotation.query import AnnotationQuery  # local import
 
         if not isinstance(self.query, AnnotationQuery):
             raise TypeError("AnnotationGraphSource.query must be an AnnotationQuery")
 
+        self._resolve()
+        arms = [(proj, list(proj.nodes)) for proj in self.projections if self._readable(proj)]
+        if not arms:
+            return
+        root = {name: path for name, (level, path) in self._scoped().items() if level == "root"}
+
+        readers = [self._reader(proj, roles) for proj, roles in arms]
+        scan = self.query.scan(
+            [proj.array_path for proj, _ in arms],
+            where=[self._row_scope(proj, k) for k, (proj, _) in enumerate(arms)],
+            root=root, window=size,
+        )
+        for docs, rows in scan:
+            atoms: list[GraphAtom] = []
+            for arm, ann, ord_, elem in rows:
+                atoms.extend(readers[arm](ann, ord_, elem, docs[ann]))
+            yield len(docs), atoms
+
+    def _readable(self, proj: Projection) -> bool:
+        """Can this projection yield atoms under the current query? Says why
+        not, when the reason is the contract's."""
         from app.api.modules.graph.gql import projection_allowed
 
-        self._resolve()
-
-        for proj in self.projections:
-            if self.gql is not None and not projection_allowed(self.gql, proj.path):
-                continue
-            async for batch in self._project(proj, chunk_size):
-                yield batch
-
-    async def _project(
-        self, proj: Projection, chunk_size: int,
-    ) -> AsyncIterator[list[GraphAtom]]:
-        """One projection's rows → atoms, windowed by a tuple cursor."""
-        session = self.query._session
-        arr_path = proj.array_path
-        if not arr_path:
+        if self.gql is not None and not projection_allowed(self.gql, proj.path):
+            return False
+        if not proj.array_path:
             logger.warning("projection with empty path skipped: %r", proj.path)
-            return
-
-        roles = list(proj.nodes)
+            return False
+        roles = proj.nodes
         if not roles and proj.about != "self":
             # A connection with no participants is not a row. But a row that
             # mints a node of its OWN is meaningful without any — an exhibit
             # relates to nothing until something cites it, a named event until
-            # an observation says it belongs. Skipping those dropped the whole
-            # section before a query ever ran, and the only trace was a log
-            # line: the projection was configured, the rows were in the
-            # annotation, and the graph simply had no evidence in it.
+            # an observation says it belongs.
             logger.warning("projection %r has no node roles; skipped", proj.path)
-            return
+            return False
         if proj.about and proj.about not in ("self", "between") and not any(
             _answers_to(role, proj.about) for role in roles
         ):
             _warn_about_names_no_role(
                 proj.path, proj.about, tuple(r.label or r.path for r in roles),
             )
+        return True
 
-        # **Windowed by annotation, not by exploded row.** Each window first
-        # takes the next ``chunk_size`` annotations off the index — plain
-        # columns, no JSON — and only then fans *those* out through the
-        # LATERAL, whole. It used to page the exploded rows themselves with a
-        # tuple cursor (annotation id, ordinality) and a LIMIT, which no index
-        # can serve: every window unpacked, decompressed and sorted every
-        # annotation behind the cursor to keep 500 rows of them. Quadratic in
-        # the run — 210 s for run 433's 4,677 annotations, ~80% of it inside
-        # Postgres. Whole annotations per window also means no array is ever
-        # split across two windows, so the cursor is the id alone.
-        last_id: int | None = None
+    def _row_scope(self, proj: Projection, k: int) -> tuple[list[str], dict[str, Any]]:
+        """GQL tier 1 for arm *k* — compiled against this projection's own
+        predicate accessor, so a field that calls its predicate ``relation``
+        still filters. Rows dropped here never leave Postgres."""
+        if self.gql is None or not self.gql.has_row_scope:
+            return [], {}
+        from app.api.modules.graph.gql import row_predicate_sql
 
-        while True:
-            clauses, params = self.query._base_where(include_cursor=False)
-            page_where = list(clauses)
-            page_params = dict(params)
-            if last_id is not None:
-                page_where.append("a.id < :stream_cursor_id")
-                page_params["stream_cursor_id"] = last_id
-            page = [r[0] for r in session.exec(text(f"""
-                SELECT a.id FROM annotation a
-                WHERE {' AND '.join(page_where)}
-                ORDER BY a.id DESC
-                LIMIT :stream_lim
-            """).bindparams(**page_params, stream_lim=chunk_size)).all()]
-            if not page:
-                return
+        return row_predicate_sql(
+            self.gql,
+            _predicate_sql(proj.predicate) if proj.predicate else "NULL",
+            param_prefix=f"gql{k}",
+            # ``doc.`` climbs to the annotation root, and only this class knows
+            # which of its paths live on the element — so it supplies the accessor.
+            doc_accessor=self._path_accessor,
+            section=_section_of(proj.path),
+            sections=self._section_names(),
+        )
 
-            # Filters written against this projection's array evaluate on the
-            # lateral element; anything else falls through to EXISTS.
-            self.query._apply_conditions(
-                clauses, params, element_alias="elem", active_explosion=arr_path,
+    def _scoped(self) -> dict[str, tuple[str, str]]:
+        """The panel-wide paths every row carries — the document rung and the
+        two group-bys — as ``name -> (level, path)``: read off the element when
+        the path explodes one of this graph's own arrays, off the annotation
+        root otherwise. The reading side of :meth:`_path_accessor`."""
+        named = {
+            "doc_place": self.doc_place,
+            "doc_time": self.doc_time,
+            "edge_group_raw": self.edge_group_by,
+            # A computed grouping key is derived from the assembled graph, not
+            # read off the row.
+            "node_group_raw": None if is_computed_group(self.node_group_by) else self.node_group_by,
+        }
+        arrays = {p.array_path for p in self.projections}
+        out: dict[str, tuple[str, str]] = {}
+        for name, path in named.items():
+            if not path:
+                continue
+            ep = parse_explosion(path)
+            if ep.is_exploded and ep.array_field in arrays:
+                out[name] = ("elem", ep.remainder or "")
+            elif ep.is_exploded:
+                logger.warning(
+                    "AnnotationGraphSource: path %r references an array outside the "
+                    "active projections; evaluating at annotation root", path,
+                )
+                out[name] = ("root", ep.array_field or path)
+            else:
+                out[name] = ("root", path)
+        return out
+
+    def _reader(
+        self, proj: Projection, roles: list[NodeRole],
+    ) -> Callable[[int, int, Any, tuple[Any, Any, dict[str, Any]]], list[GraphAtom]]:
+        """How to read one element of *proj*: ``(annotation, ordinality,
+        element, doc) -> atoms``.
+
+        Compiled once per projection from what it binds — who, when, where,
+        how much, on what grounds, how it reads — so a row costs a handful of
+        lookups on its element, and what it says is one :class:`Facts` shared
+        by every atom it fans into.
+
+        **Role values are expanded here** rather than by extra LATERALs. A role
+        may be multi-valued (``beguenstigte_firmen[*]`` inside a row), and
+        giving each its own LATERAL would make the scan a cross product.
+        Fanning in Python keeps one row per element and puts the combinatorics
+        where they are cheap and inspectable.
+
+        **A row is only useful if SOMETHING in it resolved.** For a connection
+        that means a participant: an edge between nothing and nothing is not a
+        row. But a row that mints a node of its own is meaningful without
+        participants — an exhibit relates to nothing until something cites it —
+        so an ``about: self`` row also passes on its own identity, label, time
+        or place.
+        """
+        about_self = proj.about == "self"
+        # ``about: "<role>"`` — the row describes one of its participants.
+        subject = (
+            proj.about.strip().lower()
+            if proj.about and proj.about not in ("self", "between") else None
+        )
+        who = [
+            (
+                role, _role_value(role),
+                _text_at(role.type_path) if role.type_path else None,
+                # What a label template calls this role…
+                (role.label or role.path or "").strip().lower(),
+                # …and whether the row is about it.
+                subject is not None and _answers_to(role, subject),
             )
-            clauses.append("a.id = ANY(:stream_page)")
-            params["stream_page"] = page
+            for role in roles
+        ]
 
-            # Three storage conventions coexist in the wild — flat dotted key,
-            # nested path, and document-unwrapped root. ``jsonb_value_accessor``
-            # COALESCEs across all three so a projection resolves regardless of
-            # which shape the annotation task materialized.
-            arr_expr, arr_params = jsonb_value_accessor(
-                "a.value", arr_path, param_name="proj_arr",
-            )
-            params.update(arr_params)
+        def bound(path: str | None) -> Callable[[Any], str | None]:
+            return _text_at(path) if path else _unbound
 
-            selects: list[str] = [
-                "a.id AS annotation_id",
-                "elem_idx.ord AS ord",
-            ]
-            # Accessors for the row's OWN bindings — identity, when, where.
-            # A row that mints a node of its own is meaningful through these
-            # even when it names no participants.
-            own_accessors: list[str] = []
-            for i, role in enumerate(roles):
-                selects.append(f"{_role_json_sql(role)} AS r{i}_val")
-                if role.type_path:
-                    acc, p = jsonb_accessor("elem", role.type_path, param_name=f"r{i}_tp")
-                    params.update(p)
-                    selects.append(f"{acc} AS r{i}_type")
+        # Time and place read identically — ``{at}`` is a degenerate
+        # ``{start, end}``. A place with both ends is a trajectory: the row is
+        # at neither endpoint, it spans them.
+        when, active, where = proj.time, proj.activity, proj.place_binding
+        at_t0 = bound((when.start or when.at) if when else None)
+        at_t1 = bound(when.end if when else None)
+        at_act0 = bound((active.start or active.at) if active else None)
+        at_act1 = bound(active.end if active else None)
+        at_place = bound((where.at or where.start) if where else None)
+        at_place_to = bound(where.end if where else None)
+        at_place_kind = bound(where.kind if where else None)
+        at_weight = bound(proj.weight)
+        # Occurrences: identity and display are separate concerns. The name is
+        # what other rows reference and what dedup keys on; the label is what
+        # reads well on a card. And the kind, when one array carries many.
+        at_name = bound(proj.node_name)
+        at_type = bound(proj.node_type_path)
+        shows = [
+            (fld, _text_at(fld))
+            for fld in _label_fields(proj.node_label, [r.label or r.path for r in roles])
+        ] if about_self else []
+        # The row's OWN bindings — identity, when, where, how it reads — are
+        # what make an ``about: self`` row meaningful by itself.
+        own = about_self and bool(
+            (when and (when.start or when.at)) or (where and (where.at or where.start))
+            or proj.node_name or shows
+        )
+        vacuous = not who and not own      # nothing to test: every row passes
 
-            if proj.predicate:
-                selects.append(f"{_predicate_sql(proj.predicate)} AS predicate")
-            # Time and place read identically — ``{at}`` is a degenerate
-            # ``{start, end}``. A place with both ends is a trajectory: the
-            # atom is at neither endpoint, it spans them.
-            pb = proj.place_binding
-            for key, path in (
-                ("t0", (proj.time.start or proj.time.at) if proj.time else None),
-                ("t1", proj.time.end if proj.time else None),
-                ("act0", (proj.activity.start or proj.activity.at) if proj.activity else None),
-                ("act1", proj.activity.end if proj.activity else None),
-                ("place", (pb.at or pb.start) if pb else None),
-                ("place_to", pb.end if pb else None),
-                ("place_kind", pb.kind if pb else None),
-                ("weight_raw", proj.weight),
-                # Occurrences: identity and display are separate concerns. The
-                # name is what other rows reference and what dedup keys on; the
-                # label is what reads well on a card.
-                ("occ_name", proj.node_name),
-                # …and the kind, when one array carries many of them.
-                ("occ_type", proj.node_type_path),
-            ):
-                if not path:
+        at_predicate = _predicate_at(proj.predicate) if proj.predicate else None
+        scoped = self._scoped()
+
+        def panel(name: str) -> Callable[[Any, dict[str, Any]], Any]:
+            """A panel-wide path: off the element when it explodes one of this
+            graph's own arrays, off the annotation root otherwise."""
+            level, path = scoped.get(name, (None, ""))
+            if level == "elem":
+                get = _text_at(path)
+                return lambda elem, root: get(elem)
+            if level == "root":
+                return lambda elem, root: root.get(name)
+            return lambda elem, root: None
+
+        doc_place, doc_time = panel("doc_place"), panel("doc_time")
+        edge_group, node_group = panel("edge_group_raw"), panel("node_group_raw")
+        columns = list(dict.fromkeys(
+            _as_triplet_key(fp.field) for fp in proj.properties or self.forward_properties
+        ))
+        # Evidence: an explicit binding, else the inline convention.
+        ev_path = proj.evidence.path if proj.evidence else "justification"
+        at_evidence = _value_at(ev_path) if "." in ev_path else (lambda elem: _key(elem, ev_path))
+        passes = self._evidence_passes
+        occurrence = about_self and proj.node_kind != "entity"
+        # Which rung of the place ladder these rows speak from: a seat ("the
+        # company is registered there") is weaker than a stated site.
+        place_source = "attribute" if subject is not None else "row"
+        path, section = proj.path, _section_of(proj.path)
+
+        def read(
+            ann: int, ord_: int, elem: Any, doc: tuple[Any, Any, dict[str, Any]],
+        ) -> list[GraphAtom]:
+            present = vacuous
+            per_role: list[tuple[NodeRole, list[tuple[str, str]], bool]] = []
+            by_role: dict[str, str] = {}
+            for role, get, get_type, called, is_subject in who:
+                raw = get(elem)
+                if raw is _MISSING:
                     continue
-                acc, p = jsonb_accessor("elem", path, param_name=f"sel_{key}")
-                params.update(p)
-                if key in ("t0", "place", "occ_name"):
-                    own_accessors.append(acc)
-                selects.append(f"{acc} AS {key}")
-
-            label_roles = [r.label or r.path for r in roles]
-            for i, fld in enumerate(_label_fields(proj.node_label, label_roles)):
-                acc, p = jsonb_accessor("elem", fld, param_name=f"sel_lbl{i}")
-                params.update(p)
-                selects.append(f"{acc} AS {_label_alias(fld, i)}")
-                own_accessors.append(acc)
+                present = True
+                named = _coerce_role_values(raw, role, get_type(elem) if get_type else None)
+                if named:
+                    per_role.append((role, named, is_subject))
+                    if about_self:
+                        by_role[called] = ", ".join(n for n, _ in named)
+            t0, place, name = at_t0(elem), at_place(elem), at_name(elem)
+            shown = {fld: found for fld, get in shows if (found := get(elem)) is not None}
+            if not present and not (about_self and (
+                t0 is not None or place is not None or name is not None or shown
+            )):
+                return []
 
             # The asset rung — the LAST resort of the time ladder, and the only
-            # rung that is not a claim.
-            #
-            # ``document.dated`` asks a model for a date the database already
-            # knows, and on the second real run it came back empty: every node
-            # in the graph was untimed, so the scrubber, the activity bars and
-            # the lanes were all dead over a corpus whose two assets carry exact
-            # publication timestamps. A file's own timestamp is not something to
-            # infer.
-            #
-            # ``event_timestamp`` only, never ``created_at``: when we ingested a
-            # 1970s memo says nothing about the memo, and dating it by the scrape
-            # would be a fabrication wearing a timestamp's clothes.
-            selects.append("ast.event_timestamp AS asset_time")
+            # rung that is not a claim: the file's own ``event_timestamp``,
+            # never ``created_at``.
+            _, asset_time, root = doc
+            self._anchor(ann, doc_place(elem, root), doc_time(elem, root), asset_time)
 
-            # The document rung. Annotation-scoped, so these resolve on
-            # ``a.value`` rather than on the lateral element — the same
-            # accessor the aggregation-level group-bys use.
-            for key, path in (("doc_place", self.doc_place),
-                              ("doc_time", self.doc_time)):
-                if not path:
-                    continue
-                acc, p = self._path_accessor(path, param_prefix=key)
-                params.update(p)
-                selects.append(f"{acc} AS {key}")
+            if columns:
+                properties: dict[str, Any] | None = {
+                    bare: _text(_key(elem, bare)) for bare in columns
+                }
+            elif about_self and isinstance(elem, dict):
+                # Undeclared contract: the row's own scalars become the node's
+                # properties, so `<section>.<column>` addresses the same thing
+                # in a filter, a table and a CLUSTER binding. Scalars only — an
+                # object or a list is a participant or a justification, and
+                # both have homes.
+                properties = {
+                    k: v for k, v in elem.items()
+                    if k not in _GROUNDS_FIELDS and not isinstance(v, (dict, list))
+                    and v not in (None, "")
+                }
+            else:
+                properties = None
+            evidence = at_evidence(elem)
+            if not (isinstance(evidence, dict) and evidence and passes(evidence, proj)):
+                evidence = None
+            label = None
+            if about_self:
+                label = _render_label(proj.node_label, shown, by_role)
+                if not label and occurrence:
+                    # **An address is not a label.** With nothing declared,
+                    # identity falls back to `annotation:path:ordinality` —
+                    # correct as an identity (stable, never folds two reports
+                    # of one meeting) and unusable as a display name: it is
+                    # the JSON leaking onto the canvas. The section and the
+                    # ordinal say the same thing and read.
+                    label = f"{section} #{ord_}"
 
-            if self.edge_group_by:
-                acc, p = self._path_accessor(self.edge_group_by, param_prefix="egfp")
-                params.update(p)
-                selects.append(f"{acc} AS edge_group_raw")
-            # A computed grouping key is derived from the assembled graph, not
-            # read off the row — selecting it as a JSONB path would look for a
-            # column called "neighbours:Interest" and find nothing.
-            if self.node_group_by and not is_computed_group(self.node_group_by):
-                acc, p = self._path_accessor(self.node_group_by, param_prefix="ngfp")
-                params.update(p)
-                selects.append(f"{acc} AS node_group_raw")
-
-            forwarded = proj.properties or self.forward_properties
-            for i, fp in enumerate(forwarded):
-                bare = _as_triplet_key(fp.field)
-                selects.append(
-                    f"elem->>'{bare.replace(chr(39), chr(39) * 2)}' "
-                    f"AS {_safe_col_alias(bare, f'fp_{i}')}"
-                )
-            # **A row's own columns, when nobody declared which to forward.**
-            #
-            # Forwarding is opt-in, and the mega scenario's templates opt in for
-            # every occurrence. A contract that declares nothing therefore mints
-            # nodes with an EMPTY property bag — so `CLUSTER:financial_records.
-            # transaction_type` resolved the path correctly, read the node, and
-            # found nothing there. The column existed in the row table two
-            # panes away and could not reach the canvas.
-            #
-            # Selecting the element itself costs one column and no schema
-            # knowledge, which is what makes it work on a contract nobody
-            # annotated. `_atoms_for_row` copies the scalars; nested objects
-            # stay out, because a participant is a role and not a property.
-            if not forwarded and proj.about == "self":
-                selects.append("elem AS row_element")
-
-            # Evidence: an explicit binding, else the inline convention.
-            ev_path = proj.evidence.path if proj.evidence else "justification"
-            ev_acc, ev_params = jsonb_value_accessor(
-                "elem", ev_path, param_name="ev_path",
-            ) if "." in ev_path else (
-                f"elem->'{ev_path.replace(chr(39), chr(39) * 2)}'", {},
+            facts = Facts(
+                t0=t0, t1=at_t1(elem), act0=at_act0(elem), act1=at_act1(elem),
+                place=place, place_to=at_place_to(elem), place_kind=at_place_kind(elem),
+                place_source=place_source, magnitude=_number(at_weight(elem)),
+                evidence=evidence, label=label, occurrence=occurrence,
+                properties=properties,
+                edge_group=edge_group(elem, root), group=node_group(elem, root),
+                interned=self._places,
             )
-            params.update(ev_params)
-            selects.append(f"{ev_acc} AS evidence")
 
-            # A row is only useful if SOMETHING in it resolved.
-            #
-            # For a connection that means a participant: an edge between
-            # nothing and nothing is not a row. But a row that mints a node of
-            # its own is meaningful without participants — **an exhibit relates
-            # to nothing until something cites it**, and a named event relates
-            # to nothing until an observation says it belongs. Gating those on
-            # ``role_present`` dropped the whole section before it could reach
-            # the aggregator, silently: the projection was configured, the rows
-            # were there, and the graph simply had no evidence and no events in
-            # it. So an ``about: self`` row also passes on its own identity,
-            # label, time or place.
-            present = [f"{_role_json_sql(r)} IS NOT NULL" for r in roles]
-            if proj.about == "self":
-                present += [f"{acc} IS NOT NULL" for acc in own_accessors]
-            role_present = " OR ".join(present) if present else "TRUE"
-
-            # GQL tier 1 — compiled against this projection's own predicate
-            # accessor, so a field that calls its predicate ``relation`` still
-            # filters. Rows dropped here never reach the aggregator.
-            if self.gql is not None and self.gql.has_row_scope:
-                from app.api.modules.graph.gql import row_predicate_sql
-                pred_expr = (
-                    _predicate_sql(proj.predicate) if proj.predicate else "NULL"
+            # ── What is this row ABOUT? Three deposits of one mechanism. ────
+            if about_self:
+                # Identity, in precedence order: an identifier the document
+                # supplies (``node_name`` — a case number, an exhibit number;
+                # it is also what lets another row reference this one), else
+                # positional — honest and stable: it never folds two reports
+                # of one meeting together, and it does not renumber when a live
+                # run adds annotations.
+                #
+                # A content address over ``(type, participants, when)`` is the
+                # natural third rung and is deliberately **not** the default:
+                # folding two documents' accounts of one event is a resolution
+                # decision, not a silent read-time merge.
+                ident = (name.strip() if name else "") or f"{ann}:{path}:{ord_}"
+                # The row may name its own kind — one ``observations[*]`` array
+                # whose ``kind`` column says payment, meeting or filing. Falls
+                # back to the pinned value, then to a generic, so a projection
+                # that pins nothing still produces something filterable.
+                kind = at_type(elem)
+                node_type = (
+                    (kind.strip() if kind else "") or proj.node_type
+                    or ("Occurrence" if occurrence else "Entity")
                 )
-                gq_clauses, gq_params = row_predicate_sql(
-                    self.gql, pred_expr,
-                    # ``doc.`` climbs to the annotation root, and only this
-                    # class knows the three storage conventions a value may be
-                    # written in — so it supplies the accessor.
-                    doc_accessor=self._path_accessor,
-                    section=_section_of(proj.path),
-                    sections=self._section_names(),
-                )
-                clauses.extend(gq_clauses)
-                params.update(gq_params)
+                return self._occurrence_atoms(proj, per_role, facts, ann, ident, node_type)
+            if subject is not None:
+                return self._property_atoms(proj, per_role, facts, ann, subject)
+            predicate = (at_predicate(elem) or "") if at_predicate else ""
+            return self._connection_atoms(proj, per_role, facts, ann, predicate)
 
-            where = " AND ".join(clauses) + f" AND ({role_present})"
-
-            # `a` is the window's annotations, each value decompressed ONCE. A
-            # TOASTed jsonb is decompressed again at every reference, and the
-            # accessors above reference `a.value` per element row — the array
-            # expression twice, each document-rung COALESCE up to three times —
-            # so the bare table cost ~36 decompressions per annotation per
-            # projection. The materialised CTE keeps the table's name and
-            # columns, so no accessor, filter or GQL clause needs to know.
-            sql = text(f"""
-                WITH a AS MATERIALIZED (
-                    SELECT {_annotation_columns()},
-                           CASE WHEN jsonb_typeof(value) = 'object'
-                                THEN value || '{{}}'::jsonb ELSE value END AS value
-                    FROM annotation WHERE id = ANY(:stream_page)
-                )
-                SELECT {', '.join(selects)}
-                FROM a
-                LEFT JOIN asset ast ON ast.id = a.asset_id
-                CROSS JOIN LATERAL jsonb_array_elements(
-                    {safe_array_elements(arr_expr)}
-                ) WITH ORDINALITY AS elem_idx(elem, ord)
-                WHERE {where}
-                ORDER BY a.id DESC, elem_idx.ord ASC
-            """).bindparams(**params)
-
-            batch: list[GraphAtom] = []
-            for raw in session.exec(sql).all():
-                row = _Row(raw._mapping)
-                self._record_doc_anchor(row)
-                batch.extend(self._atoms_for_row(row, proj, roles))
-            if batch:
-                yield batch
-
-            last_id = page[-1]
-            if len(page) < chunk_size:
-                return
+        return read
 
     def _section_names(self) -> frozenset[str]:
         """Every section name this run has, lowercased.
@@ -683,7 +845,7 @@ class AnnotationGraphSource:
         The canvas and the table are two readings of one filter, and this method
         is why that is structural rather than a discipline: it rebuilds the
         clause list from the very same ``_base_where`` + ``_apply_conditions`` +
-        ``row_predicate_sql`` sequence :meth:`_project` uses. There is no second
+        ``row_predicate_sql`` sequence the graph's scan runs under. There is no second
         filter implementation that could drift from the first, so ``MVP`` S3
         cannot be violated without deleting code that both paths call.
 
@@ -753,7 +915,7 @@ class AnnotationGraphSource:
         if cursor is not None:
             # The LATERAL fans one annotation into many rows, so a scalar cursor
             # on ``a.id`` would drop the tail of any annotation whose array
-            # overflows the page. Same tuple cursor as ``_project``.
+            # overflows the page.
             page_clauses.append(
                 "(a.id < :rows_cur_id "
                 "OR (a.id = :rows_cur_id AND elem_idx.ord > :rows_cur_ord))"
@@ -838,7 +1000,7 @@ class AnnotationGraphSource:
 
         return items, nxt, total, census
 
-    def _record_doc_anchor(self, row: Any) -> None:
+    def _anchor(self, ann: int, place: Any, when: Any, asset_when: Any) -> None:
         """Remember what the *document* said about where and when it is — and
         what the **file** says about when it is, which is not the same claim.
 
@@ -851,15 +1013,11 @@ class AnnotationGraphSource:
         itself — a claim, and the model may have got it wrong or left it out.
         ``asset_time`` is the asset's own ``event_timestamp`` — not a claim at
         all, and therefore both more reliable and less specific. The ordering
-        between them belongs in :func:`_attach_doc_anchors`, where the rest of
-        the ladder is.
+        between them belongs in :class:`_Documents`, where they are read.
         """
-        place = getattr(row, "doc_place", None) if self.doc_place else None
-        when = getattr(row, "doc_time", None) if self.doc_time else None
-        asset_when = getattr(row, "asset_time", None)
         if not place and not when and not asset_when:
             return
-        slot = self.doc_anchors.setdefault(row.annotation_id, {})
+        slot = self.doc_anchors.setdefault(ann, {})
         if place and not slot.get("place"):
             slot["place"] = str(place)
         if when and not slot.get("time"):
@@ -870,241 +1028,82 @@ class AnnotationGraphSource:
                 else str(asset_when)
             )
 
-    def _atoms_for_row(
-        self, row: Any, proj: Projection, roles: list[NodeRole],
+    @staticmethod
+    def _connection_atoms(
+        proj: Projection,
+        per_role: list[tuple[NodeRole, list[tuple[str, str]], bool]],
+        facts: Facts,
+        ann: int,
+        predicate: str,
     ) -> list[GraphAtom]:
-        """Fan one SQL row into node atoms and cross-role edge atoms.
-
-        Role values are expanded **here** rather than by extra LATERALs. A role
-        may be multi-valued (``beguenstigte_firmen[*]`` inside a row), and
-        giving each its own LATERAL would make the ordinality cursor a tuple per
-        role and the SQL a cross product. Reading the role as raw JSONB and
-        fanning in Python keeps one stable cursor and puts the combinatorics
-        where they're cheap and inspectable.
-        """
-        shared: dict[str, Any] = {}
-        if self.edge_group_by:
-            shared["_edge_group"] = getattr(row, "edge_group_raw", None)
-        if self.node_group_by:
-            ng = getattr(row, "node_group_raw", None)
-            shared["_node_group_subj"] = ng
-            shared["_node_group_obj"] = ng
-        for key, attr in (("_t0", "t0"), ("_t1", "t1"),
-                          ("_act0", "act0"), ("_act1", "act1"),
-                          ("_place", "place"), ("_place_to", "place_to"),
-                          ("_place_kind", "place_kind")):
-            v = getattr(row, attr, None)
-            if v is not None:
-                shared[key] = v
-        # Which rung of the place ladder this row speaks from. A stated site
-        # ("the meeting was in Valletta") outranks a seat ("the company is
-        # registered there"), and both must stay distinguishable downstream —
-        # rendering them alike would present a filing address as a whereabouts.
-        shared["_place_source"] = "attribute" if (
-            proj.about and proj.about not in ("self", "between")
-        ) else "row"
-        raw_w = getattr(row, "weight_raw", None)
-        if raw_w is not None:
-            try:
-                shared["_edge_weight_raw"] = float(raw_w)
-            except (TypeError, ValueError):
-                pass
-        forwarded = proj.properties or self.forward_properties
-        for i, fp in enumerate(forwarded):
-            bare = _as_triplet_key(fp.field)
-            shared[f"fp__{bare}"] = getattr(
-                row, _safe_col_alias(bare, f"fp_{i}"), None,
-            )
-        if not forwarded:
-            # Undeclared contract: the row's own scalars become the node's
-            # properties, so `<section>.<column>` addresses the same thing in a
-            # filter, a table and a CLUSTER binding. Scalars only — an object or
-            # a list is a participant or a justification, and both have homes.
-            element = getattr(row, "row_element", None)
-            if isinstance(element, dict):
-                for k, v in element.items():
-                    if k in _GROUNDS_FIELDS or isinstance(v, (dict, list)):
-                        continue
-                    if v not in (None, ""):
-                        shared[f"fp__{k}"] = v
-        ev = getattr(row, "evidence", None)
-        if isinstance(ev, dict) and ev and self._evidence_passes(ev, proj):
-            shared["_inline_justification"] = ev
-
-        # Resolve each role to its (name, type) values.
-        per_role: list[tuple[NodeRole, list[tuple[str, str]]]] = []
-        for i, role in enumerate(roles):
-            explicit_type = getattr(row, f"r{i}_type", None) if role.type_path else None
-            vals = _coerce_role_values(
-                getattr(row, f"r{i}_val", None), role, explicit_type,
-            )
-            if vals:
-                per_role.append((role, vals))
-
-        atoms: list[GraphAtom] = []
-        ann_id = row.annotation_id
-        predicate = (getattr(row, "predicate", None) or "") if proj.predicate else ""
-
-        # ── What is this row ABOUT? Three deposits of one mechanism. ────────
-        if proj.about == "self":
-            return self._occurrence_atoms(row, proj, per_role, shared, ann_id)
-        if proj.about and proj.about != "between":
-            return self._property_atoms(proj, per_role, shared, ann_id)
-
-        # ── about: between (or unset) — the row relates its participants ────
-        #
+        """``about: between`` (or unset) — the row relates its participants."""
+        path = proj.path
         # Node atoms for every resolved value. Emitted unconditionally so an
         # entity that relates to nothing still reaches the graph.
-        for role, vals in per_role:
-            for name, etype in vals:
-                atoms.append(NodeRow(
-                    annotation_id=ann_id, name=name, type=etype,
-                    properties=shared, source_path=proj.path, role=role.label,
-                ))
-
+        atoms: list[GraphAtom] = [
+            NodeRow(ann, name, etype, facts, path, role.label)
+            for role, named, _ in per_role for name, etype in named
+        ]
         # Edge atoms across *distinct role slots* only — never within one
         # multi-valued role. Bounds edges by roles² instead of values², so a row
         # naming 50 co-participants cannot contribute 1,225 edges and exhaust
         # ``top_n_edges``. Declaring the same path as two roles is the escape
         # hatch for a genuine clique.
-        for si in range(len(per_role)):
-            for oi in range(si + 1, len(per_role)):
-                s_role, s_vals = per_role[si]
-                o_role, o_vals = per_role[oi]
-                for s_name, s_type in s_vals:
-                    for o_name, o_type in o_vals:
+        for si, (s_role, s_named, _) in enumerate(per_role):
+            for o_role, o_named, _ in per_role[si + 1:]:
+                for s_name, s_type in s_named:
+                    for o_name, o_type in o_named:
                         # An entity related to itself is noise in any projection.
                         if (s_name.strip().lower() == o_name.strip().lower()
                                 and s_type.strip().lower() == o_type.strip().lower()):
                             continue
                         atoms.append(TripletRow(
-                            annotation_id=ann_id,
-                            subject_name=s_name, subject_type=s_type,
-                            predicate=predicate,
-                            object_name=o_name, object_type=o_type,
-                            properties=shared,
-                            source_path=proj.path,
-                            subject_role=s_role.label,
-                            object_role=o_role.label,
+                            ann, s_name, s_type, predicate, o_name, o_type,
+                            facts=facts, source_path=path,
+                            subject_role=s_role.label, object_role=o_role.label,
                         ))
         return atoms
 
+    @staticmethod
     def _occurrence_atoms(
-        self,
-        row: Any,
         proj: Projection,
-        per_role: list[tuple[NodeRole, list[tuple[str, str]]]],
-        shared: dict[str, Any],
-        ann_id: int,
+        per_role: list[tuple[NodeRole, list[tuple[str, str]], bool]],
+        facts: Facts,
+        ann: int,
+        name: str,
+        node_type: str,
     ) -> list[GraphAtom]:
         """``about: self`` — the row is a thing, and gets a node of its own.
 
         One occurrence node carrying the row's **own** when, where, magnitude
-        and grounds, plus one role-labelled edge to each participant.
-
-        **Participants inherit nothing.** That empty ``properties`` dict on the
-        edge atoms is the whole point of this branch. Handing every atom the
-        same ``shared`` dict is what smeared one row's date across everyone
-        named in it, so a person's interval became the union of every act they
-        ever appeared in and the time slider filtered on a fiction.
+        and grounds, plus one role-labelled edge to each participant, which
+        carries only what describes the row as a whole
+        (:meth:`Facts.for_edges`). An ``entity`` node is minted the same way
+        and simply does not claim to have happened — see
+        ``Projection.node_kind``.
 
         Edges run occurrence → participant, so a row with N participants costs
         N edges rather than N² — and no pair edge is invented between two
         participants who were merely present in the same row.
         """
-        name = self._occurrence_name(row, proj, per_role, ann_id)
-        is_occurrence = proj.node_kind != "entity"
-
-        # The row may name its own kind — one ``observations[*]`` array whose
-        # ``kind`` column says payment, meeting or filing. Falls back to the
-        # pinned value, then to a generic, so a projection that pins nothing
-        # still produces something filterable.
-        declared = getattr(row, "occ_type", None) if proj.node_type_path else None
-        node_type = (
-            (str(declared).strip() if isinstance(declared, str) and declared.strip() else None)
-            or proj.node_type
-            or ("Occurrence" if is_occurrence else "Entity")
-        )
-
-        # ``shared`` reaches only the occurrence in this branch, so its display
-        # label and kind ride on it rather than widening the atom shape.
-        #
-        # An ``entity`` node is minted the same way and simply does not claim to
-        # have happened — see ``Projection.node_kind``.
-        if is_occurrence:
-            shared["_is_occurrence"] = True
-        label = _render_label(row, proj.node_label, per_role)
-        if not label and is_occurrence:
-            # **An address is not a label.** With nothing declared, identity
-            # falls back to `annotation:path:ordinality` — correct as an
-            # identity (stable, never folds two reports of one meeting) and
-            # unusable as a display name: a contract that declares no
-            # `node_name` rendered every node as
-            # `5940:document.financial_records[*]:1`, which is the JSON leaking
-            # onto the canvas.
-            #
-            # The section and the ordinal say the same thing and read. Identity
-            # is untouched — this is the *display* half, which is why they were
-            # separate fields to begin with.
-            label = f"{_section_of(proj.path)} #{getattr(row, 'ord', 0)}"
-        if label:
-            shared["_node_label"] = label
-
-        # ← the scoping fix: participants inherit NOTHING from the row.
-        #
-        # With one exception, and it is not a leak. ``_edge_group`` describes
-        # the EDGE, not the participant at its far end — an edge out of a
-        # `denied` statement is a denied edge, and every role edge of one row
-        # belongs to that row. Withholding it meant `edge_group_by: modality`
-        # produced nothing on an occurrence graph, so a denial painted exactly
-        # like an assertion: the one failure mode the model forbids outright.
-        #
-        # Node-scoped keys (`_t0`, `_place`, `_node_group_*`) stay out, which is
-        # what stops one act's date smearing across everyone named in it.
-        edge_props: dict[str, Any] = {}
-        if "_edge_group" in shared:
-            edge_props["_edge_group"] = shared["_edge_group"]
-        # …and the row's FORWARDED properties, for exactly the argument above.
-        # A forwarded property describes the ROW — `modality`, `kind`,
-        # `currency` — and every role edge of one row belongs to that row, so
-        # withholding them is the same mistake `_edge_group` was fixed for.
-        #
-        # Measured before this: 0 of 192 edges carried any property on run
-        # 15010, so `edgeEpistemics` (which reads `properties.modality`) had
-        # nothing to read and every denial painted exactly like an assertion.
-        #
-        # Still NOT node-scoped keys — `_t0`, `_place`, `_node_group_*` stay
-        # out, which is what stops one act's date smearing across everyone
-        # named in it. The distinction is whose fact it is, not where it is
-        # convenient to put it.
-        for key, value in shared.items():
-            if key.startswith("fp__") and value is not None:
-                edge_props[key] = value
-
-        atoms: list[GraphAtom] = [NodeRow(
-            annotation_id=ann_id, name=name, type=node_type,
-            properties=shared, source_path=proj.path, role=proj.label,
-        )]
-        for role, vals in per_role:
-            for pname, ptype in vals:
+        path, ties = proj.path, facts.for_edges()
+        atoms: list[GraphAtom] = [NodeRow(ann, name, node_type, facts, path, proj.label)]
+        for role, named, _ in per_role:
+            for pname, ptype in named:
                 atoms.append(TripletRow(
-                    annotation_id=ann_id,
-                    subject_name=name, subject_type=node_type,
-                    predicate=role.label or "participant",
-                    object_name=pname, object_type=ptype,
-                    properties=dict(edge_props),
-                    source_path=proj.path,
-                    subject_role=proj.label,
-                    object_role=role.label,
+                    ann, name, node_type, role.label or "participant", pname, ptype,
+                    facts=ties, source_path=path,
+                    subject_role=proj.label, object_role=role.label,
                 ))
         return atoms
 
+    @staticmethod
     def _property_atoms(
-        self,
         proj: Projection,
-        per_role: list[tuple[NodeRole, list[tuple[str, str]]]],
-        shared: dict[str, Any],
-        ann_id: int,
+        per_role: list[tuple[NodeRole, list[tuple[str, str]], bool]],
+        facts: Facts,
+        ann: int,
+        subject: str,
     ) -> list[GraphAtom]:
         """``about: "<role>"`` — the row describes one participant.
 
@@ -1114,78 +1113,34 @@ class AnnotationGraphSource:
         entity slot itself is a closed ``{name, type}`` shape.
 
         Other roles still become nodes (a place named here is a real place), but
-        with empty properties: the row is about the subject, not about them.
+        say nothing of them: the row is about the subject, not about them.
         A ``predicate`` turns the description into a visible edge as well;
         without one the value is an anchor and nothing is drawn.
         """
-        subject = (proj.about or "").strip().lower()
-        atoms: list[GraphAtom] = []
-        subject_vals: list[tuple[str, str]] = []
-
-        for role, vals in per_role:
-            is_subject = _answers_to(role, subject)
+        path = proj.path
+        atoms: list[GraphAtom] = [
+            NodeRow(ann, pname, ptype, facts if is_subject else _NOTHING, path, role.label)
+            for role, named, is_subject in per_role for pname, ptype in named
+        ]
+        described: list[tuple[str, str]] = []
+        for _, named, is_subject in per_role:
             if is_subject:
-                subject_vals = vals
-            for pname, ptype in vals:
-                atoms.append(NodeRow(
-                    annotation_id=ann_id, name=pname, type=ptype,
-                    properties=shared if is_subject else {},
-                    source_path=proj.path, role=role.label,
-                ))
-
-        if not subject_vals:
-            # The row names nobody to describe. Roles with no value are left
-            # out of ``per_role``, so this is a blank in one row far more often
-            # than a contract that names no such role; that case is said once,
-            # in ``_project``.
-            return atoms
-
-        if proj.predicate:
-            for role, vals in per_role:
-                if _answers_to(role, subject):
+                described = named
+        # The row may name nobody to describe: roles with no value are left out
+        # of ``per_role``, so this is a blank in one row far more often than a
+        # contract that names no such role; that case is said once, by
+        # :meth:`_readable`.
+        if described and proj.predicate:
+            for role, named, is_subject in per_role:
+                if is_subject:
                     continue
-                for s_name, s_type in subject_vals:
-                    for o_name, o_type in vals:
+                for s_name, s_type in described:
+                    for o_name, o_type in named:
                         atoms.append(TripletRow(
-                            annotation_id=ann_id,
-                            subject_name=s_name, subject_type=s_type,
-                            predicate=proj.predicate,
-                            object_name=o_name, object_type=o_type,
-                            properties={},
-                            source_path=proj.path,
-                            subject_role=subject, object_role=role.label,
+                            ann, s_name, s_type, proj.predicate, o_name, o_type,
+                            source_path=path, subject_role=subject, object_role=role.label,
                         ))
         return atoms
-
-    @staticmethod
-    def _occurrence_name(
-        row: Any,
-        proj: Projection,
-        per_role: list[tuple[NodeRole, list[tuple[str, str]]]],
-        ann_id: int,
-    ) -> str:
-        """Identity for an occurrence, in precedence order.
-
-        1. **An identifier the document supplies** (``node_name``) — a case
-           number, exhibit number, tail number. A name, not bookkeeping, so
-           asking for it is extraction and it is reliable. This is also what
-           lets another row reference this one.
-        2. **Positional** — ``annotation:path:ordinality``. Honest and stable:
-           it never folds two reports of one meeting together, and it does not
-           renumber when a live run adds annotations.
-
-        A content address over ``(type, participants, when)`` is the natural
-        third rung and is deliberately **not** the default: folding two
-        documents' accounts of one event is a resolution decision, made with
-        the alias/embedding machinery that already exists, not a silent
-        read-time merge that would also collapse two genuinely distinct acts
-        with the same cast on the same day.
-        """
-        if proj.node_name:
-            declared = getattr(row, "occ_name", None)
-            if isinstance(declared, str) and declared.strip():
-                return declared.strip()
-        return f"{ann_id}:{proj.path}:{getattr(row, 'ord', 0)}"
 
     @staticmethod
     def _evidence_passes(ev: dict, proj: Projection) -> bool:
@@ -1252,20 +1207,120 @@ def _sql_lit(s: str) -> str:
     return s.replace("'", "''")
 
 
-def _role_json_sql(role: NodeRole) -> str:
-    """Raw JSONB for a node role, relative to the lateral ``elem``.
+# ─── Reading an element ─────────────────────────────────────────────────────
+#
+# What a row says is read here, off the element the scan shipped whole. These
+# are the reading twins of ``core.filters``' SQL accessors and answer as those
+# do, so a path means the same thing whether a filter compares it in Postgres
+# or a projection reads it here.
 
-    Three shapes to cover, and one expression that covers each:
+_MISSING: Any = object()
+"""SQL NULL: the key is not there. Distinct from ``None``, which is JSON
+``null`` — a value, and one that counts as present."""
+
+
+def _key(node: Any, key: str) -> Any:
+    """``node -> 'key'``. Only an object has keys."""
+    return node.get(key, _MISSING) if isinstance(node, dict) else _MISSING
+
+
+def _dig(node: Any, parts: Sequence[str]) -> Any:
+    """``node #> '{a,b}'``: keys through objects, indices through arrays."""
+    for part in parts:
+        if isinstance(node, dict):
+            node = node.get(part, _MISSING)
+        elif isinstance(node, list):
+            try:
+                node = node[int(part)]
+            except (ValueError, IndexError):
+                return _MISSING
+        else:
+            return _MISSING
+        if node is _MISSING:
+            return _MISSING
+    return node
+
+
+def _text(value: Any) -> str | None:
+    """``value #>> '{}'``: a scalar as its text, an object or array as JSON,
+    nothing for ``null`` or a missing key."""
+    if value is None or value is _MISSING:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _conventions(path: str) -> list[Callable[[Any], Any]]:
+    """A dotted path under each storage convention — flat key, nested path and,
+    for ``document.…``, the unwrapped root (``filters._path_branches``)."""
+    parts = path.split(".")
+    if len(parts) == 1:
+        return [lambda node: _key(node, path)]
+    reads: list[Callable[[Any], Any]] = [
+        lambda node: _key(node, path),
+        lambda node: _dig(node, parts),
+    ]
+    if parts[0] == "document":
+        rest = parts[1:]
+        reads.append(
+            (lambda node: _key(node, rest[0])) if len(rest) == 1
+            else (lambda node: _dig(node, rest))
+        )
+    return reads
+
+
+def _text_at(path: str) -> Callable[[Any], str | None]:
+    """A path as text: the first convention that yields any
+    (``filters.jsonb_accessor``)."""
+    reads = _conventions(path)
+    if len(reads) == 1:
+        read = reads[0]
+        return lambda node: _text(read(node))
+
+    def at(node: Any) -> str | None:
+        for read in reads:
+            found = _text(read(node))
+            if found is not None:
+                return found
+        return None
+
+    return at
+
+
+def _value_at(path: str) -> Callable[[Any], Any]:
+    """A path as its value: the first convention that has the key at all — a
+    JSON ``null`` is a value and wins (``filters.jsonb_value_accessor``)."""
+    reads = _conventions(path)
+
+    def at(node: Any) -> Any:
+        for read in reads:
+            found = read(node)
+            if found is not _MISSING:
+                return found
+        return _MISSING
+
+    return at
+
+
+def _role_value(role: NodeRole) -> Callable[[Any], Any]:
+    """A node role's raw value on an element.
+
+    Three shapes to cover:
 
     * empty path — the element *is* the entity (an entity roster).
-    * a triplet endpoint — COALESCE across the whole alias family, so a row
+    * a triplet endpoint — the first key of the whole alias family, so a row
       that says ``head`` still resolves for a role declared as ``subject_name``.
       This is why the alias sets live in ``schema_map`` rather than here.
     * anything else — the value at that key, whether it's an entity object, a
-      bare string, or an array of either. Python coerces.
+      bare string, or an array of either. ``_coerce_role_values`` coerces.
     """
     if not role.path:
-        return "elem"
+        return lambda elem: elem
 
     family: tuple[str, ...] | None = None
     if role.path in SUBJECT_NAME_KEYS:
@@ -1273,12 +1328,39 @@ def _role_json_sql(role: NodeRole) -> str:
     elif role.path in OBJECT_NAME_KEYS:
         family = OBJECT_NAME_KEYS
     if family:
-        return "COALESCE(" + ", ".join(f"elem->'{k}'" for k in family) + ")"
+        keys = family
+
+        def first(elem: Any) -> Any:
+            for k in keys:
+                found = _key(elem, k)
+                if found is not _MISSING:
+                    return found
+            return _MISSING
+
+        return first
 
     parts = [p for p in role.path.replace("[*]", "").split(".") if p]
     if len(parts) == 1:
-        return f"elem->'{_sql_lit(parts[0])}'"
-    return "elem #> '{" + ",".join(_sql_lit(p) for p in parts) + "}'"
+        return lambda elem: _key(elem, parts[0])
+    return lambda elem: _dig(elem, parts)
+
+
+def _predicate_at(path: str) -> Callable[[Any], str | None]:
+    """A projection's predicate as text — the reading twin of
+    :func:`_predicate_sql`, alias family included."""
+    if path in PREDICATE_KEYS:
+        def first(elem: Any) -> str | None:
+            for k in PREDICATE_KEYS:
+                found = _text(_key(elem, k))
+                if found is not None:
+                    return found
+            return None
+
+        return first
+    parts = [p for p in path.replace("[*]", "").split(".") if p]
+    if len(parts) == 1:
+        return lambda elem: _text(_key(elem, parts[0]))
+    return lambda elem: _text(_dig(elem, parts))
 
 
 def _predicate_sql(path: str) -> str:
@@ -1343,10 +1425,9 @@ def _label_fields(
     interpolates. Returns ``[]`` when there is nothing to read.
 
     A token naming a **role** is excluded, because the row already carries that
-    value in a better form: ``elem->>'by'`` is the entity object's raw JSON,
-    while ``_atoms_for_row`` has the resolved participant *names* in hand by the
-    time the label is rendered. Both callers must filter identically — the alias
-    is positional, so a mismatch in the list silently renders the wrong column.
+    value in a better form: the element's ``by`` is the entity object's raw
+    JSON, while the reader has the resolved participant *names* in hand by the
+    time the label is rendered.
     """
     if not node_label or not node_label.strip():
         return []
@@ -1355,13 +1436,6 @@ def _label_fields(
         return [node_label.strip()]
     roles = {r.strip().lower() for r in role_labels if r and r.strip()}
     return [t.strip() for t in tokens if t.strip() and t.strip().lower() not in roles]
-
-
-def _label_alias(field: str, index: int) -> str:
-    """Column alias for one label field. **The SELECT and the reader must use
-    this same function** — computing the alias twice from different fallbacks
-    is how a template silently renders empty."""
-    return _safe_col_alias(field, f"lbl_{index}")
 
 
 #: Characters a template uses to join its parts. Stripped from either end once
@@ -1403,47 +1477,52 @@ def _tidy_label(rendered: str) -> str | None:
 
 
 def _render_label(
-    row: Any,
     node_label: str | None,
-    per_role: Iterable[tuple[NodeRole, list[tuple[str, str]]]] = (),
+    shown: Mapping[str, str],
+    by_role: Mapping[str, str],
 ) -> str | None:
     """An occurrence's display name — a field's value, or a filled template.
 
+    ``shown`` is what the row's label fields (:func:`_label_fields`) read as;
+    ``by_role`` is who took part, by role.
+
     ``"{from_place} → {to_place}"`` reads far better on a card than either
-    endpoint alone, and a template costs one extra selected column per token.
-    A token that resolved to nothing renders empty rather than leaking the
-    placeholder; a template that resolved to nothing at all yields None so the
-    caller falls back to identity.
+    endpoint alone. A token that resolved to nothing renders empty rather than
+    leaking the placeholder; a template that resolved to nothing at all yields
+    None so the caller falls back to identity.
 
     **A token may name a role**, and that is the useful case for the observation
     model. An occurrence is identified by what it *is* and labelled by what
     reads well, and what reads well is almost always who was in it: bound to the
     row's own ``kind`` column alone, every act in a section renders under the
     same word — a list of fourteen rows all called "testimony". Roles resolve
-    from the participants already computed for the edge atoms, so this costs no
-    column and no query.
+    from the participants already read for the edge atoms.
     """
-    by_role = {
-        (role.label or role.path or "").strip().lower():
-            ", ".join(n for n, _ in vals)
-        for role, vals in per_role
-    }
-    fields = _label_fields(node_label, by_role.keys())
-    if not fields and not by_role:
+    if not node_label or not node_label.strip():
         return None
-    by_field = {f: _label_alias(f, i) for i, f in enumerate(fields)}
 
     def value(fld: str) -> str:
-        key = fld.strip().lower()
-        if key in by_role:
-            return by_role[key]
-        v = getattr(row, by_field.get(fld, ""), None)
-        return "" if v is None else str(v)
+        key = fld.lower()
+        return by_role[key] if key in by_role else shown.get(fld, "")
 
-    if node_label and _LABEL_TOKEN.search(node_label):
-        out = _LABEL_TOKEN.sub(lambda m: value(m.group(1).strip()), node_label)
-        return _tidy_label(out)
-    return _tidy_label(value(fields[0])) if fields else None
+    if _LABEL_TOKEN.search(node_label):
+        return _tidy_label(_LABEL_TOKEN.sub(lambda m: value(m.group(1).strip()), node_label))
+    return _tidy_label(value(node_label.strip()))
+
+
+def _number(text: Any) -> float | None:
+    """A bound weight as a number, if it is one."""
+    if text is None:
+        return None
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _unbound(_elem: Any) -> None:
+    """What a binding the projection does not declare reads as."""
+    return None
 
 
 def _as_triplet_key(field: str) -> str:
@@ -1457,14 +1536,6 @@ def _as_triplet_key(field: str) -> str:
     if s.endswith("[*]"):
         s = s[:-3]
     return s.rsplit(".", 1)[-1] if "." in s else s
-
-
-def _safe_col_alias(field_path: str, fallback: str) -> str:
-    """Build a safe SQL column alias from a field path."""
-    safe = "".join(c if c.isalnum() or c == "_" else "_" for c in field_path)
-    if not safe or not safe[0].isalpha():
-        return fallback
-    return f"_fp_{safe}"
 
 
 # ─── PersistentGraphSource (materialized) ───────────────────────────────────
@@ -1486,10 +1557,10 @@ class PersistentGraphSource:
     infospace_id: int
     order: Literal["id", "weight"] = "id"
 
-    async def windows(self, chunk_size: int) -> AsyncIterator[list[TripletRow]]:
+    def windows(self, size: int) -> Iterator[tuple[int, list[TripletRow]]]:
         last_id: int | None = None
         while True:
-            params = {"iid": self.infospace_id, "stream_lim": chunk_size}
+            params = {"iid": self.infospace_id, "stream_lim": size}
             where = ["ge.infospace_id = :iid"]
             if self.graph_id is not None:
                 where.append("ge.graph_id = :gid")
@@ -1519,7 +1590,7 @@ class PersistentGraphSource:
             if not rows:
                 return
 
-            yield [
+            yield len(rows), [
                 TripletRow(
                     annotation_id=row.annotation_id,
                     subject_name=row.subject_name or "",
@@ -1532,363 +1603,589 @@ class PersistentGraphSource:
             ]
 
             last_id = rows[-1].edge_id
-            if len(rows) < chunk_size:
+            if len(rows) < size:
                 return
 
 
-# ─── stream_graph — unified streamer ────────────────────────────────────────
+# ─── The fold ───────────────────────────────────────────────────────────────
+#
+# A graph is a fold over atoms. Every node and every edge is a *slot*: what the
+# rows read so far say about one thing. A slot only grows, and each of its
+# parts combines in one of four ways —
+#
+#     counts add · sets union · spans widen · a first stays first
+#
+# — so the same moves absorb a row, fold a typeless mention into its typed
+# twin, and would join two partial readings of one run.
 
 
-async def stream_graph(
-    session: Session,
-    infospace_id: int,
-    source: GraphSource,
-    *,
-    top_n_nodes: int | None = 1000,
-    top_n_edges: int | None = 5000,
-    chunk_size: int = 500,
-) -> AsyncIterator[GraphChunk]:
-    """Aggregate a graph from a streaming triplet source. Bounded memory.
+class Stat:
+    """A running number — how many, their sum, the largest, the first — which
+    is every aggregate an edge weight or a forwarded property can ask for."""
 
-    **Aggregation is global across all source windows.** The same triplet
-    seen in N windows updates one slot rather than emitting N edges. Caps
-    operate on UNIQUE counts (``len(edge_slots)``, kept node count). Earlier
-    versions slotted per-window and counted emissions, which inflated the
-    edge count with cross-window duplicates and tripped ``top_n_edges`` long
-    before the actual unique-edge frontier was reached — large runs ended
-    up rendering as ~150 nodes / 5000 mostly-duplicate edges.
+    __slots__ = ("n", "sum", "max", "first")
 
-    Emits the accumulated graph in fixed-size chunks at the end. The
-    ``AsyncIterator[GraphChunk]`` surface is preserved so SSE consumers
-    keep working unchanged; what they lose is *progressive* emission within
-    a single run (chunks now arrive together at the tail). That trade is
-    deliberate — correctness over progress feedback for this view.
+    def __init__(self) -> None:
+        self.n, self.sum, self.max, self.first = 0, 0.0, None, None
 
-    When the source carries optional aggregation config (``edge_weight_mode``,
-    ``forward_properties``, ``edge_group_by``, ``node_group_by``):
+    def add(self, x: float) -> None:
+        if not self.n:
+            self.first = x
+        self.n += 1
+        self.sum += x
+        if self.max is None or x > self.max:
+            self.max = x
 
-    - Edge key is ``(subj, subj_type, pred, obj, obj_type, edge_group)`` so
-      cross-group instances split into distinct edges.
-    - ``computed_weight`` derived per ``edge_weight_mode`` from accumulated
-      raw values across the entire run.
-    - ``forward_properties`` aggregated per declared ``agg`` across the run.
-    - ``node_group_by`` first-seen wins per node.
+    def of(self, agg: str) -> float | None:
+        """``first`` | ``sum`` | ``avg`` | ``max`` — nothing when nothing was a number."""
+        if not self.n:
+            return None
+        return self.sum / self.n if agg == "avg" else getattr(self, agg)
 
-    Stops reading windows once either cap is reached. ``None`` disables a
-    cap — unbounded sources should always set both to a sane upper bound.
+
+class Node:
+    """What the rows say about one entity or occurrence."""
+
+    __slots__ = (
+        "id", "ident", "type", "label", "occurrence", "mentions", "weight", "span", "activity",
+        "places", "magnitude", "group", "properties", "paths", "roles",
+        "annotations", "evidence", "about", "dated",
+    )
+
+    def __init__(self, id: str, ident: str, type: str) -> None:
+        self.id = id
+        # Identity and display are **separate**, and both are kept.
+        #
+        # ``ident`` is the string the row was named by — a document-supplied
+        # reference ("TX-1", "EX-4") or the positional fallback. It is what
+        # another row points at, and therefore what the typeless fold has to
+        # match on: the model links statements by names the *document*
+        # supplies, so evidence saying ``supports: "TX-1"`` must reach the
+        # transfer called TX-1.
+        #
+        # ``label`` is what reads on a card. An occurrence identified by a
+        # case number should still show "€4m Acme → Bellweather".
+        self.ident, self.type = ident, type
+        self.label: str | None = None
+        self.occurrence = False
+        self.mentions = 0
+        self.weight = 0                 # of the edges it is an end of
+        self.span: Span | None = None
+        self.activity: Span | None = None
+        self.places: dict[tuple, NodePlace] = {}
+        self.magnitude: float | None = None
+        self.group: Any = None
+        self.properties: dict[str, Any] = {}
+        self.paths: set[str] = set()
+        self.roles: set[str] = set()
+        self.annotations: set[int] = set()
+        self.evidence: dict[Any, dict[str, Any]] = {}
+        # What the documents it is in say of everything in them.
+        self.about: dict[str, NodePlace] = {}
+        self.dated: str | None = None
+
+    def mentioned(self, annotation: int, place: NodePlace | None, date: str | None) -> None:
+        """Take in an annotation that names this node, and what its document
+        says of everything in it — the weakest rung of both ladders.
+
+        **A document places and dates everything it mentions — weakly.** "This
+        filing concerns Malta, and is dated 2014" is real information about
+        every entity in it, and throwing it away is what leaves half a corpus
+        unplaceable and untimed. But it is the *weakest* thing you can say, so
+        it is kept apart from what rows say and read last (:meth:`Fold.view`):
+        places beside theirs, the earliest date only where they give none.
+        """
+        self.annotations.add(annotation)
+        if place is not None:
+            self.about.setdefault(name_key(place.place), place)
+        if date is not None and (self.dated is None or date < self.dated):
+            self.dated = date
+
+    def absorb(
+        self, facts: Facts, path: str | None, role: str | None, group: Any, *, own: bool,
+    ) -> None:
+        """Take in one atom that names this node.
+
+        ``own`` says whether the atom is the node's **own** row or merely one
+        that mentions it — an edge's endpoints are the latter.
+        """
+        self.mentions += 1
+        # An occurrence is never demoted, and the row that minted a node
+        # decides how it reads: a row that merely *references* it knows only
+        # the identifier. Latching both makes the answer independent of which
+        # projection happened to be read first.
+        if facts.occurrence:
+            self.occurrence = True
+        if self.label is None and facts.label:
+            self.label = facts.label
+        if path:
+            self.paths.add(path)
+        if role:
+            self.roles.add(role)
+        if facts.span is not None:
+            self.span = _widen(self.span, facts.span)
+        if facts.activity is not None:
+            self.activity = _widen(self.activity, facts.activity)
+        for key, place in facts.places:
+            if key not in self.places:
+                self.places[key] = place
+        if self.magnitude is None:
+            self.magnitude = facts.magnitude
+        # A row's forwarded fields belong to the node the row is ABOUT, exactly
+        # as its date and place do — the occurrence for an ``about: self`` row,
+        # the subject for a property row. A deposition's ``modality: denied``
+        # must not land on the witness, the person denied about, the case and
+        # the exhibit cited: the graph asserting of a *person* what a
+        # *statement* said. Edges keep the properties; nodes take only their own.
+        if own:
+            for field_, value in facts.properties:
+                self.properties.setdefault(field_, value)
+        # First-seen **non-null** wins, not first-seen: a participant reached
+        # through an occurrence's role edge (which carries no group, by design)
+        # before its roster row must still take the real value.
+        if self.group is None:
+            self.group = group
+        if facts.evidence_key is not None and facts.evidence_key not in self.evidence:
+            self.evidence[facts.evidence_key] = facts.evidence
+
+    def merge(self, other: Node) -> None:
+        """Join another slot for the same thing into this one — every part by
+        the rule it is absorbed by."""
+        self.mentions += other.mentions
+        self.weight += other.weight
+        self.occurrence = self.occurrence or other.occurrence
+        self.label = self.label or other.label
+        self.span = _widen(self.span, other.span)
+        self.activity = _widen(self.activity, other.activity)
+        for key, place in other.places.items():
+            self.places.setdefault(key, place)
+        if self.magnitude is None:
+            self.magnitude = other.magnitude
+        if self.group is None:
+            self.group = other.group
+        for field_, value in other.properties.items():
+            self.properties.setdefault(field_, value)
+        self.paths |= other.paths
+        self.roles |= other.roles
+        self.annotations |= other.annotations
+        for key, ev in other.evidence.items():
+            self.evidence.setdefault(key, ev)
+        for key, place in other.about.items():
+            self.about.setdefault(key, place)
+        self.dated = min(filter(None, (self.dated, other.dated)), default=None)
+
+
+class Edge:
+    """What the rows say about one relationship."""
+
+    __slots__ = (
+        "source", "target", "predicate", "role", "weight", "annotations", "paths",
+        "span", "activity", "evidence", "number", "properties", "numbers",
+    )
+
+    def __init__(self, source: Node, target: Node, predicate: str, role: str | None) -> None:
+        self.source, self.target = source, target
+        # First-seen original-case spelling: the slot key may be normalized so
+        # "Apple Inc." and "apple inc." merge, but we render what was written.
+        self.predicate = predicate
+        # The role the target plays. On an occurrence edge this is the
+        # participant slot (``payer``, ``via``); on a connection it is whatever
+        # the object role was called. Role-scoped degree is what turns "340
+        # connections" into "``via`` in 340 payments".
+        self.role = role
+        self.weight = 0
+        self.annotations: set[int] = set()
+        self.paths: set[str] = set()
+        self.span: Span | None = None
+        self.activity: Span | None = None
+        self.evidence: list[dict[str, Any]] = []
+        self.number: Stat | None = None
+        self.properties: dict[str, Any] = {}
+        self.numbers: dict[str, Stat] = {}
+
+
+class _Folded(dict):
+    """``string -> its dedup form``, each distinct string folded once."""
+
+    def __missing__(self, s: str) -> str:
+        folded = self[s] = s.lower().strip()
+        return folded
+
+
+class _Documents(dict):
+    """``annotation -> (place, date)``: what its document says of everything in
+    it, read once however many nodes it names."""
+
+    def __init__(self, anchors: Mapping[int, dict[str, Any]]) -> None:
+        self._anchors = anchors
+
+    def __missing__(self, annotation: int) -> tuple[NodePlace | None, str | None]:
+        said = self._anchors.get(annotation) or {}
+        place = (said.get("place") or "").strip()
+        self[annotation] = read = (
+            NodePlace(place=place, source="doc") if place else None,
+            # The document's stated date is the more specific claim and wins
+            # where it exists; the asset's ``event_timestamp`` catches
+            # everything it left empty — which on run #12424 was every single
+            # node, because the model wrote nothing into ``document.dated``
+            # and there was no rung below it.
+            _as_ts(said.get("time")) or _as_ts(said.get("asset_time")),
+        )
+        return read
+
+
+class Touched:
+    """What a window of atoms changed: each node, with the annotations new to
+    it, and each edge."""
+
+    __slots__ = ("nodes", "edges")
+
+    def __init__(self) -> None:
+        self.nodes: dict[str, set[int]] = {}
+        self.edges: dict[tuple, Edge] = {}
+
+
+class Fold:
+    """A graph being read: slots that absorb atoms, and the view of them.
+
+    **Aggregation is global.** The same triplet seen in N windows updates one
+    slot rather than emitting N edges, and caps operate on UNIQUE counts.
+
+    ``view`` does not consume the fold — it can be taken again after more
+    atoms arrive, whole or of what they touched.
     """
 
-    # Pull optional aggregation config from the source (PersistentGraphSource
-    # and other future sources can opt out by not exposing these attrs).
-    edge_weight_mode: str = getattr(source, "edge_weight_mode", "count")
-    forward_properties: list[ForwardPropertySpec] = list(
-        getattr(source, "forward_properties", []) or []
-    )
-    has_edge_group: bool = bool(getattr(source, "edge_group_by", None))
-    has_node_group: bool = bool(getattr(source, "node_group_by", None))
-    null_policy: str = getattr(source, "null_policy", "skip")
-    dedup_mode: str = getattr(source, "dedup", "exact")
+    def __init__(self, source: GraphSource, *, top_n_edges: int | None) -> None:
+        # Optional aggregation config rides on the source; one that exposes
+        # none (``PersistentGraphSource``) gets the defaults.
+        self.source = source
+        self.top_n_edges = top_n_edges
+        self.weight_mode: str = getattr(source, "edge_weight_mode", "count")
+        self.forwarded: list[ForwardPropertySpec] = list(
+            getattr(source, "forward_properties", []) or []
+        )
+        self.aggs = {_as_triplet_key(fp.field): fp.agg for fp in self.forwarded}
+        self.numeric = {f for f, agg in self.aggs.items() if agg != "first"}
+        self.edge_grouped = bool(getattr(source, "edge_group_by", None))
+        self.node_grouped = bool(getattr(source, "node_group_by", None))
+        self.zero_nulls = getattr(source, "null_policy", "skip") == "zero"
+        # For the edge key only — display strings keep their casing. Under
+        # ``normalized``, "Apple Inc." and "apple inc." collapse into one slot
+        # but render as whatever the first-seen row called itself.
+        self.folded = _Folded() if getattr(source, "dedup", "exact") == "normalized" else None
+        # Edges and nodes are independent registries: an entity that relates to
+        # nothing still appears, however it was named.
+        self.edges: dict[tuple, Edge] = {}
+        self.nodes: dict[str, Node] = {}
+        self._spelled: dict[tuple[str, str], Node] = {}
+        self._typed = self._typeless = False
+        self._documents = _Documents(getattr(source, "doc_anchors", {}))
+        self._located: dict[str, tuple[float, float] | None] = {}
 
-    def _key_norm(s: str) -> str:
-        """Normalize a string for the dedup key only — display strings keep
-        their original casing. Under ``dedup='normalized'`` "Apple Inc." and
-        "apple inc." collapse into one slot but render as whatever the
-        first-seen row called itself."""
-        return s.lower().strip() if dedup_mode == "normalized" else s
+    def _node(self, name: str, type_: str) -> Node:
+        """The slot a ``(name, type)`` spelling belongs to. The id is derived
+        from the case-insensitive form, so spelling variants share one."""
+        node = self._spelled.get((name, type_))
+        if node is None:
+            node_id = _node_id(name, type_)
+            node = self.nodes.get(node_id)
+            if node is None:
+                node = self.nodes[node_id] = Node(node_id, name, type_)
+                if (type_ or "").strip():
+                    self._typed = True
+                else:
+                    self._typeless = True
+            self._spelled[(name, type_)] = node
+        return node
 
-    # Global state. Edge slots persist across all windows so the same
-    # triplet seen N times produces ONE edge with weight N. Memory is
-    # bounded by ``top_n_edges`` (we stop allocating new slots once full;
-    # existing slots still accumulate weight from late windows).
-    edge_slots: dict[tuple[str, str, str, str, str, Any], dict[str, Any]] = {}
-    # Node slots are independent of edges. They used to be derived *from*
-    # edge_slots, which meant an entity that related to nothing never appeared
-    # however often it was named — invisible rosters. Now every atom registers
-    # its nodes directly and edges only add to them.
-    node_slots: dict[str, dict[str, Any]] = {}
-    annotation_ids_by_node: dict[str, set[int]] = {}
-    node_group_by_id: dict[str, str | None] = {}  # first-seen wins
-    # Per-node evidence: every atom where this node appears contributes its
-    # inline justification. Keyed by node id.
-    evidence_by_node: dict[str, list[dict[str, Any]]] = {}
-    # Per-node evidence dedup — same justification dict can appear multiple
-    # times when atoms share evidence; this set keys on a stable hash so
-    # we keep one copy per node per unique payload.
-    seen_evidence_keys: dict[str, set] = {}
+    def absorb(self, atoms: Iterable[GraphAtom]) -> Touched:
+        """Take in a window of atoms, and say what it changed."""
+        touched, documents = Touched(), self._documents
+        entities: list[Node] = []           # known as such before this window
 
-    def _touch_node(
-        name: str, type_: str, atom: Any, group_key: str, role: str | None = None,
-        *, own: bool = True,
-    ) -> str:
-        """Register (or update) a node slot from any atom that names it.
+        def touch(node: Node, annotation: int) -> Node:
+            new = touched.nodes.get(node.id)
+            if new is None:
+                new = touched.nodes[node.id] = set()
+                if node.mentions and not node.occurrence:
+                    entities.append(node)
+            if annotation not in node.annotations:
+                new.add(annotation)
+                node.mentioned(annotation, *documents[annotation])
+            return node
 
-        ``group_key`` selects which ``node_group_by`` value in the atom's
-        properties applies to this endpoint; ``role`` is the display label the
-        node appeared under. They are separate because an edge's two endpoints
-        read different group slots but carry their own role names.
-
-        ``own`` says whether this atom is the node's **own** row or merely one
-        that mentions it. An edge's endpoints are the latter, and the
-        distinction decides whether the row's forwarded properties land here —
-        see the harvest below.
-        """
-        props = atom.properties or {}
-        node_id = _node_id(name, type_)
-        slot = node_slots.setdefault(node_id, {
-            # Identity and display are **separate**, and both are kept.
-            #
-            # ``ident`` is the string the row was named by — a document-supplied
-            # reference ("TX-1", "EX-4") or the positional fallback. It is what
-            # another row points at, and therefore what the typeless fold has to
-            # match on: the model links statements by names the *document*
-            # supplies, so evidence saying ``supports: "TX-1"`` must reach the
-            # transfer called TX-1. Folding on the display name instead silently
-            # broke every cross-row reference the moment a projection set
-            # ``node_label`` — which the templates do for every occurrence.
-            #
-            # ``name`` is what reads on a card. An occurrence identified by a
-            # case number should still show "€4m Acme → Bellweather".
-            "ident": name,
-            "name": props.get("_node_label") or name,
-            "type": type_,
-            "kind": "occurrence" if props.get("_is_occurrence") else "entity",
-            "mentions": 0,
-            "t0": None, "t1": None, "t1_open": False,
-            "a0": None, "a1": None, "a1_open": False,
-            "place": None, "place_to": None,
-            "places": [], "place_keys": set(),
-            "magnitude": None,
-            "source_paths": set(),
-            "roles": set(),
-            "properties": {},
-        })
-        slot["mentions"] += 1
-        # An occurrence is never demoted. The row that minted it says so; every
-        # other mention is a reference to it. Without this the answer depends on
-        # read order — an exhibit reached first as the target of a `cites` edge
-        # latched ``entity``, so ``kind:occurrence`` could not find it and the
-        # item pane would not list it, and running the projections in the other
-        # order silently gave the opposite result.
-        if props.get("_is_occurrence"):
-            slot["kind"] = "occurrence"
-        # Same rule for the display name. The row that minted the node decides
-        # how it reads; a row that merely *references* it by name knows only the
-        # identifier. Read the reference first and an exhibit was captioned
-        # "Exhibit C" instead of the words it contains.
-        if props.get("_node_label") and not slot.get("_labelled"):
-            slot["name"] = props["_node_label"]
-            slot["_labelled"] = True
-        if atom.source_path:
-            slot["source_paths"].add(atom.source_path)
-        if role:
-            slot["roles"].add(role)
-        _absorb_interval(slot, props, "_t0", "_t1", "t0", "t1", "t1_open")
-        _absorb_interval(slot, props, "_act0", "_act1", "a0", "a1", "a1_open")
-        # ── Places accumulate; they do not overwrite ────────────────────────
-        #
-        # A node's location is a *list*, because that is what the world is: a
-        # company holds a registered office, a head office and a tax residence
-        # at the same time, in three countries, each over its own interval.
-        # First-seen-wins gives one right answer and several wrong ones, and
-        # makes a redomiciliation invisible.
-        trip = bool(props.get("_place_to"))
-        for raw, end in ((props.get("_place"), "from" if trip else None),
-                         (props.get("_place_to"), "to")):
-            if not raw:
-                continue
-            entry = {
-                "place": str(raw),
-                "lat": None, "lon": None,
-                "from": _as_ts(props.get("_t0")),
-                "to": _as_ts(props.get("_t1")),
-                "kind": (str(props["_place_kind"])
-                         if props.get("_place_kind") else None),
-                "source": props.get("_place_source", "row"),
-                "end": end,
-            }
-            key = (entry["place"], entry["from"], entry["to"],
-                   entry["kind"], entry["source"], entry["end"])
-            if key not in slot["place_keys"]:
-                slot["place_keys"].add(key)
-                slot["places"].append(entry)
-            if slot["place"] is None and end != "to":
-                slot["place"] = entry["place"]
-        # A trajectory's far end. Present only when the projection bound
-        # ``place {start, end}`` — a movement is at neither endpoint, it spans
-        # them, and the renderer needs both to draw the arc.
-        if slot["place_to"] is None and props.get("_place_to"):
-            slot["place_to"] = str(props["_place_to"])
-        # Magnitude is what the document said this act was worth. Kept apart
-        # from ``frequency`` (how often we saw it) because they answer
-        # different questions and conflating them is how "mentioned a lot"
-        # starts looking like "large".
-        if slot["magnitude"] is None and props.get("_edge_weight_raw") is not None:
-            slot["magnitude"] = props["_edge_weight_raw"]
-        # A row's forwarded fields belong to the node the row is ABOUT, exactly
-        # as its date and place do. Declared on the wire since the beginning and
-        # never filled, so an exhibit's stance, source and locator were read off
-        # an empty dict and the evidence pane fell back to the node's label.
-        #
-        # Reached only for the node the row is ABOUT — the occurrence for an
-        # ``about: self`` row, the subject for a property row. Participants stay
-        # clean, which is the same scoping rule as everywhere else.
-        #
-        # ``own`` is what enforces that now. Role edges used to carry ``{}``, so
-        # the rule held by accident; once forwarded properties were put ON the
-        # edges — deliberately, so ``edgeEpistemics`` could paint a denial
-        # differently from an assertion — every endpoint began inheriting them
-        # through here. A deposition's ``modality: denied`` landed on the
-        # witness, the person denied about, the case, and the exhibit cited:
-        # the graph asserting of a *person* what a *statement* said. Exactly the
-        # smearing the `_t0` / `_place` exclusions above exist to prevent, one
-        # field over. Edges keep the properties; nodes take only their own.
-        if own:
-            for key, value in props.items():
-                if key.startswith("fp__") and value is not None:
-                    slot["properties"].setdefault(key[4:], value)
-        annotation_ids_by_node.setdefault(node_id, set()).add(atom.annotation_id)
-        # First-seen **non-null** wins, not first-seen. An occurrence's
-        # role-edges carry empty properties by design (participants inherit
-        # nothing), so a participant reached through one before its roster row
-        # would otherwise latch ``None`` and never take the real value — making
-        # colour-by and cluster-by depend on which projection happened to be
-        # read first. Same trap for any projection that simply lacks the field.
-        if has_node_group and node_group_by_id.get(node_id) is None:
-            node_group_by_id[node_id] = props.get(group_key)
-        ev = props.get("_inline_justification")
-        if isinstance(ev, dict) and ev:
-            try:
-                ev_key = json.dumps(ev, sort_keys=True, default=str)
-            except (TypeError, ValueError):
-                ev_key = id(ev)
-            seen = seen_evidence_keys.setdefault(node_id, set())
-            if ev_key not in seen:
-                seen.add(ev_key)
-                evidence_by_node.setdefault(node_id, []).append(ev)
-        return node_id
-
-    async for window in source.windows(chunk_size):
-        if not window:
-            continue
-
-        for row in window:
-            props = row.properties or {}
+        edges, cap = self.edges, self.top_n_edges
+        grouped, node_grouped, folded = self.edge_grouped, self.node_grouped, self.folded
+        for atom in atoms:
+            facts = atom.facts
 
             # Node atoms carry no relationship — register and move on.
-            if isinstance(row, NodeRow):
-                if row.name:
-                    _touch_node(
-                        row.name, row.type, row, "_node_group_subj", row.role,
+            if isinstance(atom, NodeRow):
+                if atom.name:
+                    touch(self._node(atom.name, atom.type), atom.annotation_id).absorb(
+                        facts, atom.source_path, atom.role,
+                        facts.group if node_grouped else None, own=True,
                     )
                 continue
 
-            edge_group = props.get("_edge_group") if has_edge_group else None
-
-            key = (
-                _key_norm(row.subject_name), _key_norm(row.subject_type),
-                _key_norm(row.predicate),
-                _key_norm(row.object_name), _key_norm(row.object_type),
-                edge_group,
-            )
-            new_edge = key not in edge_slots
-            # Cap on UNIQUE edges. Once full, drop further new keys but keep
-            # aggregating into existing slots so weight totals stay accurate.
-            if (
-                new_edge
-                and top_n_edges is not None
-                and len(edge_slots) >= top_n_edges
-            ):
-                continue
-
-            slot = edge_slots.setdefault(key, {
-                "weight": 0,
-                "annotation_ids": set(),
-                "weight_sum": 0.0,     # for edge_weight_mode = sum/avg/max/count_times
-                "weight_count": 0,     # non-null count of edge_weight_field values
-                "weight_max": None,    # for max_property
-                "weight_first": None,  # for property mode
-                "fp_values": {_as_triplet_key(fp.field): [] for fp in forward_properties},
-                # Per-edge evidence: ordered list of inline justification dicts
-                # from each contributing triplet. Empty when no triplet had
-                # justification populated.
-                "evidence": [],
-                # Existence interval and activity interval, unioned across every
-                # contributing atom. An open end (a bare timestamp) wins: the
-                # union of "from A onward" and "[B, C]" is "from min onward".
-                "t0": None, "t1": None, "t1_open": False,
-                "a0": None, "a1": None, "a1_open": False,
-                "source_paths": set(),
-                # First-seen original-case display strings. The slot key uses
-                # normalized values so "Apple Inc." and "apple inc." merge,
-                # but we render whichever spelling appeared first.
-                "subject_name_display": row.subject_name,
-                "subject_type_display": row.subject_type,
-                "predicate_display": row.predicate,
-                "object_name_display": row.object_name,
-                "object_type_display": row.object_type,
-                # The role the target plays. On an occurrence edge this is the
-                # participant slot (``payer``, ``via``); on a connection it is
-                # whatever the object role was called. Role-scoped degree is
-                # what turns "340 connections" into "``via`` in 340 payments",
-                # which is how an intermediary is discovered rather than declared.
-                "role_display": row.object_role,
-            })
-            slot["weight"] += row.weight
-            slot["annotation_ids"].add(row.annotation_id)
-            if row.source_path:
-                slot["source_paths"].add(row.source_path)
-            _absorb_interval(slot, props, "_t0", "_t1", "t0", "t1", "t1_open")
-            _absorb_interval(slot, props, "_act0", "_act1", "a0", "a1", "a1_open")
-
-            inline_just = props.get("_inline_justification")
-            if isinstance(inline_just, dict) and inline_just:
-                slot["evidence"].append(inline_just)
-
-            raw_w = props.get("_edge_weight_raw")
-            if raw_w is None and null_policy == "zero":
-                raw_w = 0.0
-            if raw_w is not None:
-                slot["weight_sum"] += raw_w
-                slot["weight_count"] += 1
-                if slot["weight_max"] is None or raw_w > slot["weight_max"]:
-                    slot["weight_max"] = raw_w
-                if slot["weight_first"] is None:
-                    slot["weight_first"] = raw_w
-
-            # **Whatever the atom carries, not whatever the panel listed.**
-            #
-            # This read only the PANEL's `forward_properties`, so a projection
-            # declaring `properties: [{field: modality}]` put modality on its
-            # NODES and never on its EDGES. With no panel config that left every
-            # edge with an empty property bag — measured: 0 of 192 on run 15010 —
-            # and `edgeEpistemics` reads `properties.modality`, so **every denial
-            # painted exactly like an assertion**. On a corpus where the
-            # difference between alleged and adjudicated is the whole point,
-            # that is not a missing feature, it is a wrong picture.
-            #
-            # The atom already carries `fp__<field>` for the projection's own
-            # declarations (and, on an undeclared contract, for the row's own
-            # scalars). The node side has always read them that way; this is the
-            # edge side catching up.
-            for key, v in props.items():
-                if not key.startswith("fp__") or v is None:
+            group = facts.edge_group if grouped else None
+            if folded is None:
+                key = (atom.subject_name, atom.subject_type, atom.predicate,
+                       atom.object_name, atom.object_type, group)
+            else:
+                key = (folded[atom.subject_name], folded[atom.subject_type],
+                       folded[atom.predicate], folded[atom.object_name],
+                       folded[atom.object_type], group)
+            edge = edges.get(key)
+            if edge is None:
+                # Cap on UNIQUE edges. Once full, drop further new keys but
+                # keep aggregating into existing slots so totals stay accurate.
+                if cap is not None and len(edges) >= cap:
                     continue
-                slot["fp_values"].setdefault(key[4:], []).append(v)
+                edge = edges[key] = Edge(
+                    self._node(atom.subject_name, atom.subject_type),
+                    self._node(atom.object_name, atom.object_type),
+                    atom.predicate, atom.object_role,
+                )
+            touched.edges[key] = edge
+            edge.weight += atom.weight
+            edge.source.weight += atom.weight
+            edge.target.weight += atom.weight
+            edge.annotations.add(atom.annotation_id)
+            if atom.source_path:
+                edge.paths.add(atom.source_path)
+            if facts.span is not None:
+                edge.span = _widen(edge.span, facts.span)
+            if facts.activity is not None:
+                edge.activity = _widen(edge.activity, facts.activity)
+            if facts.evidence is not None:
+                edge.evidence.append(facts.evidence)
+            raw = facts.magnitude
+            if raw is None and self.zero_nulls:
+                raw = 0.0
+            if raw is not None:
+                if edge.number is None:
+                    edge.number = Stat()
+                edge.number.add(raw)
+            # **Whatever the atom carries, not whatever the panel listed.** The
+            # atom carries a field for each of the projection's own
+            # declarations (and, on an undeclared contract, for the row's own
+            # scalars), so a projection declaring ``modality`` puts it on its
+            # EDGES as well as its nodes — which is what lets a denial paint
+            # differently from an assertion.
+            for field_, value in facts.properties:
+                edge.properties.setdefault(field_, value)
+                if field_ in self.numeric:
+                    try:
+                        number = float(value)
+                    except (TypeError, ValueError):
+                        continue
+                    edge.numbers.setdefault(field_, Stat()).add(number)
 
             # An edge's endpoints are nodes in their own right — same registry
             # the node atoms use, so intervals and evidence merge across both.
-            _touch_node(row.subject_name, row.subject_type, row,
-                        "_node_group_subj", row.subject_role, own=False)
-            _touch_node(row.object_name, row.object_type, row,
-                        "_node_group_obj", row.object_role, own=False)
+            touch(edge.source, atom.annotation_id).absorb(
+                facts, atom.source_path, atom.subject_role,
+                facts.group if node_grouped else None, own=False,
+            )
+            touch(edge.target, atom.annotation_id).absorb(
+                facts, atom.source_path, atom.object_role,
+                facts.group if node_grouped else None, own=False,
+            )
 
-        # Stop reading windows once either cap is reached.
-        if top_n_edges is not None and len(edge_slots) >= top_n_edges:
-            break
-        if top_n_nodes is not None and len(node_slots) >= top_n_nodes:
-            break
+        # An edge is of another kind out of an occurrence (:func:`_edge_kind`),
+        # so a node that turned out to be one changed every edge out of it.
+        turned = {node.id for node in entities if node.occurrence}
+        if turned:
+            touched.edges.update(
+                (key, edge) for key, edge in edges.items() if edge.source.id in turned)
+        return touched
 
-    if not node_slots:
+    @property
+    def ambiguous(self) -> bool:
+        """Whether mentions without a type stand beside typed ones: which of
+        them are one node then depends on everything read (:meth:`_whole`)."""
+        return self._typed and self._typeless
+
+    def _whole(self) -> tuple[dict[str, Node], dict[str, str]]:
+        """Each node with its typeless mention folded in, and where each folded
+        id went.
+
+        ``""`` is not a type — it is an absence. Two mentions of "Angela
+        Merkel", one saying ``Politician`` and one saying nothing, are the same
+        entity with partial information, and keeping them apart defeats the
+        point of projecting several fields into one graph.
+
+        **Only when the typed twin is unambiguous.** If a name has two or more
+        typed variants (``Washington`` the person and ``Washington`` the
+        place), the typeless mention could belong to either, so it stays its
+        own node rather than being guessed into one.
+
+        Matched on ``ident``, never on the display name: a row references
+        another by the identifier the document gave it, and a readable caption
+        must not make an occurrence unreferenceable.
+        """
+        if not self.ambiguous:
+            return self.nodes, {}
+        typed: dict[str, list[str]] = {}
+        typeless: list[tuple[str, str]] = []
+        for node_id, node in self.nodes.items():
+            ident = (node.ident or node.label or "").strip().lower()
+            if not ident:
+                continue
+            if (node.type or "").strip():
+                typed.setdefault(ident, []).append(node_id)
+            else:
+                typeless.append((node_id, ident))
+        twin = {
+            node_id: typed[ident][0] for node_id, ident in typeless
+            if len(typed.get(ident, ())) == 1
+        }
+        whole = {i: n for i, n in self.nodes.items() if i not in twin}
+        for old, new in twin.items():
+            if whole[new] is self.nodes[new]:
+                # Joined into a copy, so the slots themselves stay as read.
+                joined = Node(new, whole[new].ident, whole[new].type)
+                joined.merge(whole[new])
+                whole[new] = joined
+            whole[new].merge(self.nodes[old])
+        return whole, twin
+
+    def view(
+        self, session: Session, infospace_id: int, *,
+        top_n_nodes: int | None = None, touched: Touched | None = None,
+    ) -> tuple[dict[str, GraphNode], dict[tuple, GraphEdge]]:
+        """The graph as read so far, each row under what identifies it: nodes
+        ranked and placed, edges weighed.
+
+        Of ``touched``, only the rows a window changed — as they stand now, but
+        each node with the annotations new to it, not all it has. Not to be
+        asked of an :attr:`ambiguous` fold.
+        """
+        whole, twin = self._whole()
+        wanted = whole if touched is None else {i: whole[i] for i in touched.nodes}
+
+        nodes: dict[str, GraphNode] = {}
+        for node_id, node in wanted.items():
+            t0, t1 = _ends(node.span)
+            a0, a1 = _ends(node.activity)
+            places = list(node.places.values())
+            place = next((p.place for p in places if p.end != "to"), None)
+            # The document rung, below what rows say. **Place is additive**: it
+            # joins ``places[]`` tagged ``source: "doc"``, so the ladder can
+            # rank it below a stated site and the renderer can never present a
+            # filing's subject like a whereabouts. An interest takes none: a
+            # motive is not somewhere.
+            if node.about and _spatial(node.type):
+                named = {name_key(p.place) for p in places}
+                places += [p for key, p in node.about.items() if key not in named]
+                place = place or strongest_place(places).place
+            nodes[node_id] = GraphNode(
+                id=node_id, name=node.label or node.ident, type=node.type,
+                kind="occurrence" if node.occurrence else "entity",
+                # An occurrence's declared kind is its type. Mirroring it means
+                # ``type:Payment`` filters occurrences with no new grammar,
+                # while ``kind:occurrence`` separates them from entities.
+                node_type=node.type if node.occurrence else None,
+                magnitude=node.magnitude,
+                # Mentions plus incident edge weight, so an entity that is
+                # named often but related rarely still ranks.
+                frequency=node.mentions + node.weight,
+                source_annotation_ids=sorted(
+                    node.annotations if touched is None else touched.nodes[node_id]),
+                group_value=node.group,
+                evidence=list(node.evidence.values()),
+                # **Time is a fallback.** Unioning the document's date would
+                # stretch every node to it and quietly make the slider lie.
+                # Open-ended: it says when it was written, not how long
+                # anything lasted.
+                t0=node.dated if t0 is None else t0, t1=t1, a0=a0, a1=a1,
+                place=place,
+                place_to=next((p.place for p in places if p.end == "to"), None),
+                places=places,
+                source_paths=sorted(node.paths),
+                roles=sorted(node.roles),
+                properties=dict(node.properties),
+            )
+
+        # Geo anchors. One batched lookup against the run's canon — coords land
+        # on ``CanonEntry.properties.coords`` via the geocode action, so a node
+        # that resolved there gets a hard position for the map/geo layout
+        # anchor without the frontend querying anything.
+        _attach_coords(session, infospace_id, nodes.values(), self._located)
+
+        if top_n_nodes is not None and len(nodes) > top_n_nodes:
+            # Keep highest-frequency nodes; edges among the dropped tail are
+            # dropped below. Sort is stable on frequency descending.
+            ranked = sorted(nodes.items(), key=lambda kv: kv[1].frequency or 0, reverse=True)
+            nodes = dict(ranked[:top_n_nodes])
+
+        edges: dict[tuple, GraphEdge] = {}
+        for key, edge in (self.edges if touched is None else touched.edges).items():
+            s_id = twin.get(edge.source.id, edge.source.id)
+            o_id = twin.get(edge.target.id, edge.target.id)
+            # A typeless endpoint folded into its typed twin can make an edge
+            # self-referential; drop those rather than render a loop.
+            if s_id == o_id:
+                continue
+            if touched is None and (s_id not in nodes or o_id not in nodes):
+                continue                    # an end was cut by the node cap
+            t0, t1 = _ends(edge.span)
+            a0, a1 = _ends(edge.activity)
+            edges[key] = GraphEdge(
+                source=s_id, target=o_id,
+                predicate=edge.predicate,
+                kind=_edge_kind(edge.predicate, edge.role, whole[s_id].occurrence),
+                role=edge.role,
+                weight=edge.weight,
+                computed_weight=self._weight(edge),
+                group_value=key[5],
+                properties=self._forwarded(edge),
+                evidence=list(edge.evidence),
+                t0=t0, t1=t1, a0=a0, a1=a1,
+                source_paths=sorted(edge.paths),
+                source_annotation_ids=sorted(edge.annotations),
+            )
+        return nodes, edges
+
+    def _weight(self, edge: Edge) -> float | None:
+        """An edge's ``computed_weight`` — nothing when the mode reads a
+        property and no row carried one."""
+        mode, number = self.weight_mode, edge.number
+        match mode:
+            case "property" | "sum_property" | "avg_property" | "max_property":
+                agg = "first" if mode == "property" else mode.removesuffix("_property")
+                return number.of(agg) if number else None
+            case "count_times_property":
+                # "Strong repeating connections get thicker": count × average.
+                return float(edge.weight) * number.of("avg") if number else None
+        return float(edge.weight)
+
+    def _forwarded(self, edge: Edge) -> dict[str, Any]:
+        """An edge's forwarded fields, each by its declared aggregation.
+
+        A field nobody wrote a spec for still forwards, as ``first`` — the only
+        aggregation that cannot invent a value, and a modality is a label
+        rather than a quantity.
+        """
+        if not self.aggs:
+            return dict(edge.properties)
+        out: dict[str, Any] = {}
+        for field_ in (*self.aggs, *edge.properties):
+            if field_ in out or field_ not in edge.properties:
+                continue
+            agg = self.aggs.get(field_, "first")
+            if agg == "first":
+                out[field_] = edge.properties[field_]
+            elif (number := edge.numbers.get(field_)) is not None:
+                out[field_] = number.of(agg)
+        return out
+
+
+def _bind(source: GraphSource, nodes: list[GraphNode], edges: list[GraphEdge]) -> None:
+    """What only the assembled graph can say, written onto its nodes: which
+    interests they serve, their size, their cluster."""
+    if not nodes:
         # **Clear what the last call decided.** These are module-level slots,
         # so an empty result used to leave the PREVIOUS query's legend standing
         # — "clustered by Interest — 8 groups" printed over a canvas with no
@@ -1900,115 +2197,6 @@ async def stream_graph(
         _LAST_CLUSTER_LEGEND.clear()
         _LAST_CLUSTER_NOTES.clear()
         return
-
-    # Fold typeless mentions into their typed twin, and remap the edges that
-    # referenced them. Without this the linking payoff doesn't land: a roster
-    # that declares no ``entity_type`` yields ``("Merkel", "")`` while the
-    # triplet that names her yields ``("Merkel", "Person")``, so the "same
-    # entity in two fields is one node" promise silently produces two.
-    id_remap = _fold_typeless_nodes(node_slots, annotation_ids_by_node,
-                                   evidence_by_node, node_group_by_id)
-
-    # Materialize node objects from the node registry. Display name/type are
-    # each slot's first-seen original-case strings; the id is derived from the
-    # case-insensitive form so spelling variants merge regardless of ``dedup``
-    # mode. Frequency is mention count plus incident edge weight, so an
-    # entity that is named often but related rarely still ranks.
-    nodes_by_id: dict[str, GraphNode] = {}
-    for node_id, slot in node_slots.items():
-        kind = slot.get("kind", "entity")
-        nodes_by_id[node_id] = GraphNode(
-            id=node_id, name=slot["name"], type=slot["type"],
-            kind=kind,
-            # An occurrence's declared kind is its type. Mirroring it means
-            # ``type:Payment`` filters occurrences with no new grammar, while
-            # ``kind:occurrence`` separates them from entities.
-            node_type=slot["type"] if kind == "occurrence" else None,
-            magnitude=slot.get("magnitude"),
-            frequency=slot["mentions"],
-            source_annotation_ids=sorted(annotation_ids_by_node.get(node_id, set())),
-            group_value=node_group_by_id.get(node_id) if has_node_group else None,
-            evidence=evidence_by_node.get(node_id, []),
-            t0=slot["t0"],
-            t1=None if slot["t1_open"] else slot["t1"],
-            a0=slot["a0"],
-            a1=None if slot["a1_open"] else slot["a1"],
-            place=slot["place"],
-            place_to=slot.get("place_to"),
-            places=[NodePlace(**p) for p in slot.get("places", [])],
-            source_paths=sorted(slot["source_paths"]),
-            roles=sorted(r for r in slot["roles"] if r),
-            properties=slot.get("properties") or {},
-        )
-    for slot in edge_slots.values():
-        s_id = id_remap.get(
-            _node_id(slot["subject_name_display"], slot["subject_type_display"]),
-            _node_id(slot["subject_name_display"], slot["subject_type_display"]),
-        )
-        o_id = id_remap.get(
-            _node_id(slot["object_name_display"], slot["object_type_display"]),
-            _node_id(slot["object_name_display"], slot["object_type_display"]),
-        )
-        for nid in (s_id, o_id):
-            if nid in nodes_by_id:
-                nodes_by_id[nid].frequency += slot["weight"]
-
-    # The document rung, applied before coordinates so a doc place geocodes
-    # through the same path as any other.
-    _attach_doc_anchors(
-        nodes_by_id, annotation_ids_by_node,
-        getattr(source, "doc_anchors", None) or {},
-    )
-
-    # Geo anchors. One batched lookup against the run's canon — coords land on
-    # ``CanonEntry.properties.coords`` via the geocode action, so a node that
-    # resolved there gets a hard position for the map/geo layout anchor without
-    # the frontend querying anything.
-    _attach_coords(session, infospace_id, nodes_by_id)
-
-    all_nodes = list(nodes_by_id.values())
-    if top_n_nodes is not None and len(all_nodes) > top_n_nodes:
-        # Keep highest-frequency nodes; edges among the dropped tail are
-        # dropped below. Sort is stable on frequency descending.
-        all_nodes.sort(key=lambda n: n.frequency or 0, reverse=True)
-        all_nodes = all_nodes[:top_n_nodes]
-    kept_ids = {n.id for n in all_nodes}
-
-    all_edges: list[GraphEdge] = []
-    for key, slot in edge_slots.items():
-        edge_group = key[5]
-        raw_s = _node_id(slot["subject_name_display"], slot["subject_type_display"])
-        raw_o = _node_id(slot["object_name_display"], slot["object_type_display"])
-        s_id = id_remap.get(raw_s, raw_s)
-        o_id = id_remap.get(raw_o, raw_o)
-        # A typeless endpoint folded into its typed twin can make an edge
-        # self-referential; drop those rather than render a loop.
-        if s_id == o_id or s_id not in kept_ids or o_id not in kept_ids:
-            continue
-        computed_weight = _compute_edge_weight(slot, edge_weight_mode)
-        edge_props = _aggregate_forward_properties(
-            slot["fp_values"], forward_properties,
-        )
-        all_edges.append(GraphEdge(
-            source=s_id, target=o_id,
-            predicate=slot["predicate_display"],
-            kind=_edge_kind(
-                slot["predicate_display"], slot.get("role_display"),
-                node_slots.get(s_id), node_slots.get(o_id),
-            ),
-            role=slot.get("role_display"),
-            weight=slot["weight"],
-            computed_weight=computed_weight,
-            group_value=edge_group,
-            properties=edge_props,
-            evidence=slot["evidence"],
-            t0=slot["t0"],
-            t1=None if slot["t1_open"] else slot["t1"],
-            a0=slot["a0"],
-            a1=None if slot["a1_open"] else slot["a1"],
-            source_paths=sorted(slot["source_paths"]),
-            source_annotation_ids=sorted(slot["annotation_ids"]),
-        ))
 
     # Computed clustering keys — an interest profile or a role distribution is
     # a property of the assembled graph, so it can only be derived here, once
@@ -2030,37 +2218,132 @@ async def stream_graph(
     # profile; the type comes from what the vector-role sections actually
     # produced, never from the word "Interest".
     if not node_group_spec and _wants_profile(source):
-        vector_type = _vector_entity_type(all_nodes, roles_by_path)
+        vector_type = _vector_entity_type(nodes, roles_by_path)
         if vector_type:
             node_group_spec = f"{NEIGHBOUR_PREFIX}{vector_type}"
 
     attach_neighbour_profiles(
-        all_nodes, all_edges, node_group_spec, roles_by_path=roles_by_path,
+        nodes, edges, node_group_spec, roles_by_path=roles_by_path,
     )
 
     # Size, and the reasons for it. Server-side because the denominator needs
     # the whole population — a median or a rank computed over the client's
     # capped view is a different number from the same query.
-    attach_sizes(all_nodes, all_edges, getattr(source, "channels", None))
+    attach_sizes(nodes, edges, getattr(source, "channels", None))
 
     # Which pile each node goes in. Beside sizes because both are bindings
     # resolved from declarations onto nodes; unlike sizes, the *geometry* stays
     # on the canvas — this only decides membership.
-    attach_clusters(all_nodes, all_edges, getattr(source, "channels", None))
+    attach_clusters(nodes, edges, getattr(source, "channels", None))
 
-    # Emit in chunks of ``chunk_size`` to preserve the iterator API and
-    # cap individual SSE event size. In practice all chunks land back-to-back
-    # at the tail of the stream — progressivity now reflects "how big each
-    # SSE frame is," not "how soon partial data arrives."
-    out_chunk_size = max(chunk_size, 1)
-    nodes_remaining = all_nodes
-    edges_remaining = all_edges
-    while nodes_remaining or edges_remaining:
-        chunk_nodes = nodes_remaining[:out_chunk_size]
-        chunk_edges = edges_remaining[:out_chunk_size]
-        nodes_remaining = nodes_remaining[out_chunk_size:]
-        edges_remaining = edges_remaining[out_chunk_size:]
-        yield GraphChunk(nodes=chunk_nodes, edges=chunk_edges)
+
+def _binds(source: GraphSource) -> bool:
+    """Whether :func:`_bind` has anything to say for this query."""
+    channels = getattr(source, "channels", None)
+    return (
+        is_computed_group(getattr(source, "node_group_by", None))
+        or _wants_profile(source)
+        or (channels is not None and any(channels.get(name) for name in ("WEIGHT", "CLUSTER")))
+    )
+
+
+class Growing:
+    """A graph while it is read, newest rows first.
+
+        for read in growing:    how many rows are in, after each window —
+                                and once more at the end, ``done``
+            growing.part()      the rows the window added or changed
+            growing.graph()     everything read so far
+
+    Each is the whole graph of the rows that are in, and the next has all of
+    it and more: nodes are added, counts grow, what a first mention said stays.
+    Nothing is made until it is asked for.
+
+    When the source carries aggregation config (``edge_weight_mode``,
+    ``forward_properties``, ``edge_group_by``, ``node_group_by``):
+
+    - Edge key is ``(subj, subj_type, pred, obj, obj_type, edge_group)`` so
+      cross-group instances split into distinct edges.
+    - ``computed_weight`` derived per ``edge_weight_mode`` from accumulated
+      raw values across everything read.
+    - ``forward_properties`` aggregated per declared ``agg``.
+    - ``node_group_by`` first-seen non-null wins per node.
+
+    Stops reading once either cap is reached. ``None`` disables a cap —
+    unbounded sources should always set both to a sane upper bound. ``shape``
+    is done to the assembled graph last: a filter on how it hangs together.
+    """
+
+    def __init__(
+        self, session: Session, infospace_id: int, source: GraphSource, *,
+        top_n_nodes: int | None = 1000, top_n_edges: int | None = 5000,
+        window: int = 500,
+        shape: Callable[[list[GraphNode], list[GraphEdge]],
+                        tuple[list[GraphNode], list[GraphEdge]]] | None = None,
+    ) -> None:
+        self._session, self._infospace_id, self._source = session, infospace_id, source
+        self._top_n_nodes, self._top_n_edges = top_n_nodes, top_n_edges
+        self._window, self._shape = window, shape
+        self._fold = Fold(source, top_n_edges=top_n_edges)
+        self._touched = Touched()
+        self.read, self.done = 0, False
+
+    @property
+    def capped(self) -> bool:
+        """Whether a cap is reached, and reading stops."""
+        return (
+            (self._top_n_edges is not None and len(self._fold.edges) >= self._top_n_edges)
+            or (self._top_n_nodes is not None and len(self._fold.nodes) >= self._top_n_nodes)
+        )
+
+    def __iter__(self) -> Iterator[int]:
+        for rows, atoms in self._source.windows(self._window):
+            self._touched = self._fold.absorb(atoms)
+            self.read += rows
+            yield self.read
+            if self.capped:
+                break
+        self._touched, self.done = Touched(), True
+        yield self.read
+
+    def part(self) -> tuple[dict[str, GraphNode], dict[tuple, GraphEdge]] | None:
+        """The rows the last window added or changed, under what identifies
+        them — None where that takes the whole graph to say: which nodes a cap
+        or a filter on its shape keeps, sizes and clusters, and whether a
+        mention without a type is one node with a typed one."""
+        if self._shape is not None or self.capped or self._fold.ambiguous or _binds(self._source):
+            return None
+        return self._fold.view(self._session, self._infospace_id, touched=self._touched)
+
+    def graph(self) -> GraphResult:
+        """Everything read so far, as one graph."""
+        by_id, by_key = self._fold.view(
+            self._session, self._infospace_id, top_n_nodes=self._top_n_nodes)
+        nodes, edges = list(by_id.values()), list(by_key.values())
+        _bind(self._source, nodes, edges)
+        if self._shape is not None:
+            nodes, edges = self._shape(nodes, edges)
+        return GraphResult(nodes=nodes, edges=edges)
+
+
+async def stream_graph(
+    session: Session,
+    infospace_id: int,
+    source: GraphSource,
+    *,
+    top_n_nodes: int | None = 1000,
+    top_n_edges: int | None = 5000,
+    chunk_size: int = 500,
+) -> AsyncIterator[GraphChunk]:
+    """The whole graph in fixed-size chunks, which caps individual SSE frames;
+    the chunks arrive together, at the end."""
+    graph = await collect_graph(
+        session, infospace_id, source,
+        top_n_nodes=top_n_nodes, top_n_edges=top_n_edges, chunk_size=chunk_size,
+    )
+    step = max(chunk_size, 1)
+    for i in range(0, max(len(graph.nodes), len(graph.edges)), step):
+        yield GraphChunk(nodes=graph.nodes[i:i + step], edges=graph.edges[i:i + step])
 
 
 #: ``node_group_by`` values that are computed from the assembled graph rather
@@ -2800,74 +3083,16 @@ def cluster_missed_keys() -> list[str]:
     return list(_LAST_CLUSTER_KEYS)
 
 
-def _attach_doc_anchors(
-    nodes_by_id: dict[str, GraphNode],
-    annotation_ids_by_node: dict[str, set[int]],
-    doc_anchors: dict[int, dict[str, Any]],
-) -> None:
-    """Apply the weakest rungs of both ladders. In place.
-
-    **A document places and dates everything it mentions — weakly.** "This
-    filing concerns Malta, and is dated 2014" is real information about every
-    entity in it, and throwing it away is what leaves half a corpus unplaceable
-    and untimed. But it is the *weakest* thing you can say, and the two axes
-    therefore behave differently:
-
-    * **Place is additive.** It joins ``places[]`` tagged ``source: "doc"``, so
-      the ladder can rank it below a stated site and the renderer can never
-      present a filing's subject like a whereabouts. A node keeps both.
-    * **Time is a fallback, two rungs deep.** ``t0``/``t1`` are single-valued,
-      so a document date fills them **only** where the node has none. Unioning
-      instead would stretch every node to the document's date and quietly make
-      the slider lie — the exact smearing the occurrence branch exists to
-      prevent. Below the document's stated date sits the asset's own
-      ``event_timestamp``, which is not a claim and cannot be left empty by a
-      model that did not feel like answering.
-
-    Interests are skipped for the same reason they are never geocoded: a motive
-    is not somewhere.
-    """
-    if not doc_anchors:
-        return
-    for node_id, node in nodes_by_id.items():
-        anns = annotation_ids_by_node.get(node_id) or ()
-        anchors = [doc_anchors[a] for a in anns if a in doc_anchors]
-        if not anchors:
-            continue
-
-        if (node.type or "").strip().lower() not in NON_SPATIAL_TYPES:
-            seen = {(p.place or "").strip().lower() for p in node.places}
-            for a in anchors:
-                place = (a.get("place") or "").strip()
-                if not place or place.lower() in seen:
-                    continue
-                seen.add(place.lower())
-                node.places = [*node.places, NodePlace(place=place, source="doc")]
-            if node.place is None and node.places:
-                node.place = strongest_place(node.places).place
-
-        if node.t0 is None:
-            # Rung 3 then rung 4, per anchor. The document's stated date is the
-            # more specific claim and wins where it exists; the asset's
-            # ``event_timestamp`` catches everything it left empty — which on
-            # run #12424 was every single node, because the model wrote nothing
-            # into ``document.dated`` and there was no rung below it.
-            stamps = sorted(
-                s for s in (
-                    _as_ts(a.get("time")) or _as_ts(a.get("asset_time"))
-                    for a in anchors
-                ) if s
-            )
-            if stamps:
-                # Earliest, and open-ended: the document says when it was
-                # written, not how long anything lasted.
-                node.t0 = stamps[0]
+def _spatial(type_: str | None) -> bool:
+    """Whether a node of this type can be somewhere."""
+    return (type_ or "").strip().lower() not in NON_SPATIAL_TYPES
 
 
 def _attach_coords(
     session: Session,
     infospace_id: int,
-    nodes_by_id: dict[str, GraphNode],
+    nodes: Iterable[GraphNode],
+    known: dict[str, tuple[float, float] | None],
 ) -> None:
     """Fill ``lat``/``lon`` for every node we can place. In place.
 
@@ -2879,271 +3104,48 @@ def _attach_coords(
 
     Matching is on the lowered place/name string, which is what makes the
     anchor work for non-location entities: an *event* whose ``place`` binding
-    says "Berlin" anchors at Berlin without being a Location itself.
+    says "Berlin" anchors at Berlin without being a Location itself. ``known``
+    is what was found so far — each name is looked up once.
 
     Silent no-op on failure — a graph must still render when nothing is
     geocoded and when a coords payload is shaped unexpectedly.
     """
-    if not nodes_by_id:
-        return
-    wanted: dict[str, list[GraphNode]] = {}
-    for node in nodes_by_id.values():
-        # **An interest is never anchored.** Coordinate anchors are for
-        # verifiable axes; an interest is imputed, and it must stay affinity-
-        # only. Matching on ``name`` would otherwise geocode an interest called
-        # "Washington" and pin a motive to a place, which is precisely the
-        # category error the model forbids.
-        if (node.type or "").strip().lower() in NON_SPATIAL_TYPES:
-            continue
-        for label in (node.place, node.name):
-            if isinstance(label, str) and label.strip():
-                wanted.setdefault(label.strip().lower(), []).append(node)
-        for entry in node.places:
-            wanted.setdefault(entry.place.strip().lower(), []).append(node)
-    if not wanted:
-        return
-    keys = list(wanted)
+    # **An interest is never anchored.** Coordinate anchors are for verifiable
+    # axes; an interest is imputed, and it must stay affinity-only. Matching on
+    # ``name`` would otherwise geocode an interest called "Washington" and pin
+    # a motive to a place, which is precisely the category error the model
+    # forbids.
+    nodes = [n for n in nodes if _spatial(n.type)]
+    names = {name_key(n.name) for n in nodes}
+    names.update(name_key(p.place) for n in nodes for p in n.places)
+    new = names.difference(known, ("",))
+    if new:
+        with tolerated(session, "graph coords: place resolution"):
+            for key, place in resolve_places(session, infospace_id, sorted(new)).items():
+                known[key] = (place.lat, place.lon) if place.located else None
 
-    def _apply(key: str, pair: tuple[float, float]) -> None:
-        for node in wanted.get(key, ()):
-            # **A place is at itself.** The node's own scalar coordinate may only
-            # come from its own name, never from something in its `places[]`.
-            #
-            # Every label a node carries lands in `wanted`, including the weak
-            # doc-rung entries the ladder appends — so whichever key happened to
-            # resolve last was writing the node's coordinate. Trieste, mentioned
-            # in a filing about Friuli Venezia Giulia, was drawn at the region's
-            # centroid: the document rung is meant to say "this is weakly about
-            # there", and it was silently relocating a place that knows exactly
-            # where it is.
-            own = (node.name or "").strip().lower() == key
-            if own:
-                node.lat, node.lon = pair
-            # Each place entry resolves on its own name — a company's Valletta
-            # seat and its Zurich head office are two coordinates on one node,
-            # and collapsing them to a single lat/lon is what hides the
-            # divergence between where a thing is registered and where it acts.
-            for i, entry in enumerate(node.places):
-                if entry.place.strip().lower() == key:
-                    node.places[i] = entry.model_copy(
-                        update={"lat": pair[0], "lon": pair[1]},
-                    )
-
-    from app.api.modules.graph.places import resolve_places
-
-    resolved = {}
-    with tolerated(session, "graph coords: place resolution"):
-        resolved = resolve_places(session, infospace_id, keys)
-    for key, place in resolved.items():
-        if place.located:
-            _apply(key, (place.lat, place.lon))
-
-    # Mirror a coordinate onto every node that is somewhere without BEING
-    # somewhere — an occurrence at Trieste, an actor with a registered seat.
-    # From the strongest rung it has, so a stated site outranks "the filing is
-    # about this region"; and only where the node did not resolve on its own
-    # name, which is the case `_apply` already handled and the only one allowed
-    # to relocate a place.
-    for node in nodes_by_id.values():
-        if node.lat is not None or not node.places:
-            continue
-        located = [p for p in node.places if p.lat is not None]
-        if not located:
-            continue
-        best = strongest_place(located)
-        node.lat, node.lon = best.lat, best.lon
-
-
-def _fold_typeless_nodes(
-    node_slots: dict[str, dict[str, Any]],
-    annotation_ids_by_node: dict[str, set[int]],
-    evidence_by_node: dict[str, list[dict[str, Any]]],
-    node_group_by_id: dict[str, str | None],
-) -> dict[str, str]:
-    """Merge typeless node slots into their typed twin. Returns an id remap.
-
-    ``""`` is not a type — it is an absence. Two mentions of "Angela Merkel",
-    one saying ``Politician`` and one saying nothing, are the same entity with
-    partial information, and keeping them apart defeats the point of projecting
-    several fields into one graph.
-
-    **Only when the typed twin is unambiguous.** If a name has two or more
-    typed variants (``Washington`` the person and ``Washington`` the place), the
-    typeless mention could belong to either, so it stays its own node rather
-    than being guessed into one. Same instinct as ``resolution.find_by_alias``
-    refusing substring matches.
-
-    Mutates *node_slots* and the side registries in place; the returned map is
-    ``old_id -> new_id`` for the edge rewrite.
-    """
-    # Matched on ``ident``, never on the display name. A row references another
-    # by the identifier the document gave it; ``node_label`` changes only what
-    # is shown, and matching on it would mean an occurrence stopped being
-    # referenceable the moment someone gave it a readable caption.
-    def _ident(slot: dict[str, Any]) -> str:
-        return (slot.get("ident") or slot["name"] or "").strip().lower()
-
-    typed_by_name: dict[str, list[str]] = {}
-    typeless: list[str] = []
-    for node_id, slot in node_slots.items():
-        if not _ident(slot):
-            continue
-        if (slot["type"] or "").strip():
-            typed_by_name.setdefault(_ident(slot), []).append(node_id)
-        else:
-            typeless.append(node_id)
-
-    remap: dict[str, str] = {}
-    for old_id in typeless:
-        slot = node_slots[old_id]
-        candidates = typed_by_name.get(_ident(slot), [])
-        if len(candidates) != 1:
-            continue
-        new_id = candidates[0]
-        target = node_slots[new_id]
-        target["mentions"] += slot["mentions"]
-        target["source_paths"] |= slot["source_paths"]
-        target["roles"] |= slot["roles"]
-        if target["place"] is None:
-            target["place"] = slot["place"]
-        for lo, hi, flag in (("t0", "t1", "t1_open"), ("a0", "a1", "a1_open")):
-            if slot[lo] and (target[lo] is None or slot[lo] < target[lo]):
-                target[lo] = slot[lo]
-            if slot[hi] and (target[hi] is None or slot[hi] > target[hi]):
-                target[hi] = slot[hi]
-            target[flag] = target[flag] or slot[flag]
-        annotation_ids_by_node.setdefault(new_id, set()).update(
-            annotation_ids_by_node.pop(old_id, set())
-        )
-        moved = evidence_by_node.pop(old_id, [])
-        if moved:
-            evidence_by_node.setdefault(new_id, []).extend(moved)
-        if node_group_by_id.get(new_id) is None and old_id in node_group_by_id:
-            node_group_by_id[new_id] = node_group_by_id[old_id]
-        node_group_by_id.pop(old_id, None)
-        del node_slots[old_id]
-        remap[old_id] = new_id
-    return remap
-
-
-_ISO_LEAD = re.compile(r"^\s*\d{4}[-/.]\d")
-
-
-def _as_ts(v: Any) -> str | None:
-    """A timestamp string we're willing to compare, or None.
-
-    Gate mirrors ``AnnotationQuery._safe_timestamptz_sql``: a leading 4-digit
-    year plus a separator. Extracted date fields are free text, so prose and
-    ``<UNKNOWN>`` sentinels have to fall out rather than poison a min/max.
-    Comparison is lexicographic, which is chronological for ISO-8601 — the
-    format structured date extraction emits.
-    """
-    if not isinstance(v, str):
-        return None
-    s = v.strip()
-    return s if s and _ISO_LEAD.match(s) else None
-
-
-def _absorb_interval(
-    slot: dict[str, Any],
-    props: dict[str, Any],
-    src_lo: str,
-    src_hi: str,
-    lo: str,
-    hi: str,
-    open_flag: str,
-) -> None:
-    """Union one atom's interval into a slot's.
-
-    ``start``+``end`` gives a closed interval; a bare ``at`` gives an
-    open-ended one ("exists from here onward" — the *only a timestamp* case).
-    An open end is absorbing: the union of "from A onward" and "[B, C]" is
-    "from min(A,B) onward", so ``open_flag`` latches and the emitted ``hi``
-    becomes None.
-    """
-    a = _as_ts(props.get(src_lo))
-    b = _as_ts(props.get(src_hi))
-    if a is None and b is None:
-        return
-    if a is not None and (slot[lo] is None or a < slot[lo]):
-        slot[lo] = a
-    if b is None:
-        # Bare timestamp (or an unparseable end) — open-ended from here.
-        if a is not None:
-            slot[open_flag] = True
-    else:
-        if slot[hi] is None or b > slot[hi]:
-            slot[hi] = b
-
-
-def _compute_edge_weight(slot: dict[str, Any], mode: str) -> float | None:
-    """Derive an edge's ``computed_weight`` from an aggregation slot.
-
-    Returns ``None`` when the mode needs property values but none were
-    present (e.g., ``sum_property`` with no non-null rows).
-    """
-    count = slot["weight"]
-    w_sum = slot["weight_sum"]
-    w_cnt = slot["weight_count"]
-    w_max = slot["weight_max"]
-    w_first = slot["weight_first"]
-
-    if mode == "count":
-        return float(count)
-    if mode == "property":
-        return w_first
-    if mode == "sum_property":
-        return w_sum if w_cnt > 0 else None
-    if mode == "avg_property":
-        return (w_sum / w_cnt) if w_cnt > 0 else None
-    if mode == "max_property":
-        return w_max
-    if mode == "count_times_property":
-        # "strong repeating connections get thicker": count × avg(property).
-        # A repeating edge with high property values lights up; a repeating
-        # edge with low property values does not.
-        if w_cnt == 0:
-            return None
-        return float(count) * (w_sum / w_cnt)
-    return float(count)
-
-
-def _aggregate_forward_properties(
-    values_by_field: dict[str, list[Any]],
-    specs: list[ForwardPropertySpec],
-) -> dict[str, Any]:
-    """Apply each ``ForwardPropertySpec.agg`` to its collected values."""
-    out: dict[str, Any] = {}
-    by_field = {_as_triplet_key(fp.field): fp for fp in specs}
-    for bare, vals in values_by_field.items():
-        if not vals:
-            continue
-        # A field nobody wrote a spec for still forwards — it came from the
-        # projection's own declaration, or from the row itself on a contract
-        # that declares nothing. `first` is the honest default for those: it is
-        # the only aggregation that cannot invent a value, and a modality is a
-        # label rather than a quantity.
-        fp = by_field.get(bare)
-        agg = fp.agg if fp is not None else "first"
-        if agg == "first":
-            out[bare] = vals[0]
-            continue
-        # Numeric aggregations: coerce, skip non-numeric.
-        nums: list[float] = []
-        for v in vals:
-            try:
-                nums.append(float(v))
-            except (TypeError, ValueError):
-                continue
-        if not nums:
-            continue
-        if agg == "sum":
-            out[bare] = sum(nums)
-        elif agg == "avg":
-            out[bare] = sum(nums) / len(nums)
-        elif agg == "max":
-            out[bare] = max(nums)
-    return out
+    for node in nodes:
+        # Each place resolves on its own name — a company's Valletta seat and
+        # its Zurich head office are two coordinates on one node, and
+        # collapsing them to a single lat/lon is what hides the divergence
+        # between where a thing is registered and where it acts.
+        for i, entry in enumerate(node.places):
+            if pair := known.get(name_key(entry.place)):
+                node.places[i] = entry.model_copy(update={"lat": pair[0], "lon": pair[1]})
+        # **A place is at itself.** The node's own coordinate comes from its
+        # own name where that is known: Trieste, mentioned in a filing about
+        # Friuli Venezia Giulia, was once drawn at the region's centroid — the
+        # document rung is meant to say "this is weakly about there", not to
+        # relocate a place that knows exactly where it is.
+        if own := known.get(name_key(node.name)):
+            node.lat, node.lon = own
+        # Otherwise a node that is somewhere without BEING somewhere — an
+        # occurrence at Trieste, an actor with a registered seat — is at the
+        # strongest rung it has, so a stated site outranks "the filing is
+        # about this region".
+        elif located := [p for p in node.places if p.lat is not None]:
+            best = strongest_place(located)
+            node.lat, node.lon = best.lat, best.lon
 
 
 async def collect_graph(
@@ -3155,21 +3157,14 @@ async def collect_graph(
     top_n_edges: int | None = 5000,
     chunk_size: int = 500,
 ) -> GraphResult:
-    """Drain stream_graph into a full (bounded) GraphResult.
-
-    Useful for blocking-shape callers — still bounded by ``top_n_*`` caps, so
-    memory stays safe. The streaming callers iterate ``stream_graph`` directly.
-    """
-
-    nodes: list[GraphNode] = []
-    edges: list[GraphEdge] = []
-    async for chunk in stream_graph(
+    """The whole graph, read to its end — bounded by the ``top_n_*`` caps."""
+    growing = Growing(
         session, infospace_id, source,
-        top_n_nodes=top_n_nodes, top_n_edges=top_n_edges, chunk_size=chunk_size,
-    ):
-        nodes.extend(chunk.nodes)
-        edges.extend(chunk.edges)
-    return GraphResult(nodes=nodes, edges=edges)
+        top_n_nodes=top_n_nodes, top_n_edges=top_n_edges, window=chunk_size,
+    )
+    for _ in growing:
+        pass
+    return growing.graph()
 
 
 #: The place ladder, strongest first. A stated site outranks a seat, which
@@ -3235,10 +3230,8 @@ def frame_coverage(
     }
 
 
-def _edge_kind(
-    predicate: str | None, role: str | None,
-    source: dict[str, Any] | None, target: dict[str, Any] | None,
-) -> str:
+@functools.lru_cache(maxsize=1 << 14)
+def _edge_kind(predicate: str | None, role: str | None, from_occurrence: bool) -> str:
     """What this edge DOES to the picture. ``sections.EDGE_KINDS``.
 
     Three rungs, and the order matters — the same ladder every other reading in
@@ -3265,9 +3258,7 @@ def _edge_kind(
     declared = edge_kind_for(predicate) or edge_kind_for(role)
     if declared:
         return declared
-    if source is not None and source.get("kind") == "occurrence":
-        return "role"
-    return "relation"
+    return "role" if from_occurrence else "relation"
 
 
 def _section_of(path: str) -> str:

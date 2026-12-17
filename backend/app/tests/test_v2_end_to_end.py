@@ -395,25 +395,17 @@ def test_an_empty_role_leaves_no_dangling_separator():
     """`"{kind} · {by} → {to}"` on a row with no `to` must not render an arrow
     pointing at nothing. Handled by cleaning the ends rather than by growing
     conditional syntax for the template, which would make it a language."""
-    from app.api.modules.graph.stream import _label_alias, _render_label
-    from app.api.modules.annotation.panel_config import NodeRole
+    from app.api.modules.graph.stream import _render_label
 
-    per_role = [
-        (NodeRole(path="by", label="by"), [("Maxwell", "Person")]),
-        (NodeRole(path="to", label="to"), []),
-    ]
-    # `kind` is the only NON-role token, so it is the row's column 0. Read the
-    # alias from the helper rather than hardcoding it — that is the same
-    # coupling the two production callers have.
-    row = type("_Row", (), {_label_alias("kind", 0): "testimony"})()
-
-    assert _render_label(row, "{kind} · {by} → {to}", per_role) \
+    # `kind` is the only NON-role token, so it is what the row's label fields
+    # read; `by` took part and `to` named nobody.
+    assert _render_label("{kind} · {by} → {to}", {"kind": "testimony"}, {"by": "Maxwell"}) \
         == "testimony · Maxwell"
 
 
-def test_a_role_token_is_not_selected_as_a_column():
-    """The two callers must filter identically — the alias is positional, so a
-    role left in the list shifts every column after it onto the wrong value."""
+def test_a_role_token_is_not_read_as_a_field():
+    """A token naming a role renders the participants' names — the field of
+    that name holds the entity object's raw JSON."""
     from app.api.modules.graph.stream import _label_fields
     assert _label_fields("{kind} · {by} → {to}", ["by", "to", "at"]) == ["kind"]
     assert _label_fields("{kind} · {by}", []) == ["kind", "by"]

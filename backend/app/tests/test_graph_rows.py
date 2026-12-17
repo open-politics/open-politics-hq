@@ -599,7 +599,7 @@ def test_a_value_set_on_a_nested_path_ors_its_probes():
 
 def _kind(pred, role=None, src_kind="entity"):
     from app.api.modules.graph.stream import _edge_kind
-    return _edge_kind(pred, role, {"kind": src_kind}, {"kind": "entity"})
+    return _edge_kind(pred, role, src_kind == "occurrence")
 
 
 def test_containment_is_recognised_however_it_was_minted():
@@ -638,8 +638,15 @@ def test_a_declared_property_reaches_the_edge_not_only_the_node():
     run 15010 — because edge forwarding read the PANEL's list rather than the
     projection's. `edgeEpistemics` reads `properties.modality`, so every denial
     painted exactly like an assertion."""
-    from app.api.modules.graph.stream import _aggregate_forward_properties
+    from app.api.modules.graph.stream import Facts, Fold, TripletRow
     # A field with no spec still forwards, with `first` — the only aggregation
     # that cannot invent a value, and a modality is a label not a quantity.
-    out = _aggregate_forward_properties({"modality": ["denied", "denied"]}, [])
-    assert out == {"modality": "denied"}
+    fold = Fold(object(), top_n_edges=None)
+    fold.absorb([
+        TripletRow(annotation_id=i, subject_name="statement", subject_type="Statement",
+                   predicate="about", object_name="Ada", object_type="Person",
+                   facts=Facts(properties={"modality": "denied"}))
+        for i in (1, 2)
+    ])
+    (edge,) = fold.edges.values()
+    assert fold._forwarded(edge) == {"modality": "denied"}

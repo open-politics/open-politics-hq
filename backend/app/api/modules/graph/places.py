@@ -199,6 +199,7 @@ def resolve_places(
                            a.metadata->>'location_lon' AS lon
                     FROM asset a
                     WHERE a.infospace_id = :iid
+                      AND a.metadata ? 'location_lat'  -- what its index is on
                       AND a.metadata->>'location_lat' IS NOT NULL
                       AND LOWER(TRIM(a.metadata->>'location')) = ANY(:keys)
                 """), {"iid": infospace_id, "keys": missing}).fetchall()

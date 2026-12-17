@@ -1274,7 +1274,8 @@ def _one_table(source, proj, show, limit, cursor, notes) -> dict:
 def _row_node_id(proj, item: dict) -> str | None:
     """The occurrence node id this row produced, reproduced exactly.
 
-    Mirrors ``AnnotationGraphSource._occurrence_name`` + ``_node_id``: a
+    Mirrors the identity ``AnnotationGraphSource._reader`` gives an ``about: self``
+    row, + ``_node_id``: a
     declared ``node_name`` when the row supplies one, else the positional
     address, and the type from ``node_type_path`` then ``node_type``. Computed
     rather than plumbed because the rows and the graph are two separate SQL

@@ -342,7 +342,7 @@ def document_dateline(asset: Any) -> str:
     converts a whole class of relative references into calendar dates.
 
     It is the same value the graph's time ladder falls back to
-    (``stream._attach_doc_anchors``), so a resolved date and an inherited one
+    (``stream.Node.mentioned``), so a resolved date and an inherited one
     can never disagree about which day the document is from.
     """
     ts = getattr(asset, "event_timestamp", None)

@@ -7,30 +7,34 @@ and get back the same graph for the same query string — so the two can never
 disagree about what the run's graph *is*.
 
     configure(aq, q=…)   →  (source, parsed)   the one place a graph is set up
-    collect(aq, source, parsed)  →  GraphResultData   drained, post tiers applied
+    grow(aq, source, parsed)     →  Growing   the graph while it is read
+    collect(aq, source, parsed)  →  GraphResultData   read to its end
 
 The query string is split in two before anything else reads it:
 ``channels.parse_channels`` claims the UPPERCASE bindings (``SECTION:``,
 ``VECTOR:``…) and ``gql.parse`` the rest. Row-scope clauses ride into the read
 query; graph-shape and traversal clauses (``degree``, ``near``, ``hops``) only
-exist once the graph is assembled, so :func:`collect` applies them after.
+exist once the graph is assembled, so :func:`grow` applies them after.
 
 Nothing here knows about Formula. ``/view`` passes the one thing a Formula
 still contributes — the legacy triplet field — as an argument.
 """
 from __future__ import annotations
 
-import asyncio
 import logging
-from typing import Any
+from functools import partial
+from typing import TYPE_CHECKING, Any
 
 from app.api.modules.annotation.query import AnnotationQuery
 from app.api.modules.graph.schemas import GraphResultData
 from app.core.db import tolerated
 
+if TYPE_CHECKING:
+    from app.api.modules.graph.stream import Growing
+
 logger = logging.getLogger(__name__)
 
-__all__ = ["configure", "collect"]
+__all__ = ["configure", "grow", "collect"]
 
 
 def configure(
@@ -120,6 +124,26 @@ def configure(
     return source, parsed
 
 
+def grow(
+    aq: AnnotationQuery,
+    source: Any,
+    parsed: Any,
+    *,
+    top_n_nodes: int | None = None,
+    top_n_edges: int | None = None,
+) -> Growing:
+    """*source* as a graph to read window by window, newest annotations first,
+    with the post-aggregation tiers as its shape."""
+    from app.api.modules.graph import gql as gql_mod
+    from app.api.modules.graph.stream import Growing
+
+    return Growing(
+        aq._session, aq._infospace_id, source,
+        top_n_nodes=top_n_nodes, top_n_edges=top_n_edges,
+        shape=partial(gql_mod.apply_to_graph, parsed) if parsed.has_post else None,
+    )
+
+
 def collect(
     aq: AnnotationQuery,
     source: Any,
@@ -128,19 +152,8 @@ def collect(
     top_n_nodes: int | None = None,
     top_n_edges: int | None = None,
 ) -> GraphResultData:
-    """Drain *source* into one graph, then apply the post-aggregation tiers.
-
-    Synchronous: callers run it in a worker thread, where spinning up a fresh
-    event loop for the streaming engine is safe.
-    """
-    from app.api.modules.graph import gql as gql_mod
-    from app.api.modules.graph.stream import collect_graph
-
-    result = asyncio.run(collect_graph(
-        aq._session, aq._infospace_id, source,
-        top_n_nodes=top_n_nodes, top_n_edges=top_n_edges,
-    ))
-    if parsed.has_post:
-        nodes, edges = gql_mod.apply_to_graph(parsed, result.nodes, result.edges)
-        result = GraphResultData(nodes=nodes, edges=edges)
-    return result
+    """*source* read to its end, as one graph."""
+    growing = grow(aq, source, parsed, top_n_nodes=top_n_nodes, top_n_edges=top_n_edges)
+    for _ in growing:
+        pass
+    return growing.graph()
