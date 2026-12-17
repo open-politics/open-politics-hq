@@ -72,11 +72,15 @@ export interface PlaneHandle {
   pause(): void;
   resume(): void;
   readonly running: boolean;
+  /** How often the reader has moved the camera or a node themselves — a
+   *  caller that frames more than once stops when it changes. */
+  readonly moves: number;
 }
 
 export interface PlaneBuffers {
   colors: Float32Array;
   sizes: Float32Array;
+  shapes: Float32Array;
   linkColors: Float32Array;
   linkWidths: Float32Array;
   linkArrows: boolean[];
@@ -194,6 +198,7 @@ export const CosmosPlane = forwardRef<PlaneHandle, CosmosPlaneProps>(function Co
   // first move takes it over, and it is left alone while they look at
   // something — until they ask for the whole again, or the picture is new.
   const taken = useRef(false);
+  const moves = useRef(0);
   const looking = useRef(false);
   looking.current = focused != null || !!highlight;
   /** How many nodes it framed last; 0 = what is drawn now it never did. */
@@ -259,8 +264,8 @@ export const CosmosPlane = forwardRef<PlaneHandle, CosmosPlaneProps>(function Co
       onSimulationPause: () => setRunning(false),
       onSimulationUnpause: () => setRunning(true),
       onSimulationTick: (alpha) => { warmth.current = alpha; moved(); },
-      onZoom: (_e, byHand) => { if (byHand) taken.current = true; moved(); },
-      onDrag: () => { taken.current = true; moved(); },
+      onZoom: (_e, byHand) => { if (byHand) { taken.current = true; moves.current++; } moved(); },
+      onDrag: () => { taken.current = true; moves.current++; moved(); },
       onTransition: moved,
       onTransitionEnd: () => {
         // A position transition pauses the layout; pick it up where the
@@ -509,6 +514,7 @@ export const CosmosPlane = forwardRef<PlaneHandle, CosmosPlaneProps>(function Co
     pause: () => { still.current = true; graphRef.current?.pause(); },
     resume: () => { still.current = false; graphRef.current?.unpause(); },
     get running() { return running.current; },
+    get moves() { return moves.current; },
   }), [view]);
 
   return (
@@ -542,6 +548,7 @@ function spreadForces(forces: GraphConfig, factor: number): GraphConfig {
 function pushBuffers(graph: Graph, b: PlaneBuffers) {
   graph.setPointColors(b.colors);
   graph.setPointSizes(b.sizes);
+  graph.setPointShapes(b.shapes);
   graph.setLinkColors(b.linkColors);
   graph.setLinkWidths(b.linkWidths);
   graph.setLinkArrows(b.linkArrows);

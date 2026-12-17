@@ -256,11 +256,11 @@ export function resolve(c: Clause, catalog: Catalog): Reading | undefined {
 const word = (v: string) => (/[",:=<>~*]|^\s|\s$/.test(v) || !v ? `"${v.replace(/"/g, '')}"` : v);
 
 /** A term written back in the dialect — undefined for what cannot be typed
- *  (a room's inside, a held snapshot, a score). */
+ *  (a room's inside, a held snapshot, a score, a question to the run). */
 export function spell(
   term: Term, nameOf: (kind: TermKind, value: string) => string, fields: readonly FieldOption[],
 ): string | undefined {
-  if (term.kind === 'region' || term.like?.length || term.measure) return undefined;
+  if (term.kind === 'region' || term.kind === 'query' || term.like?.length || term.measure) return undefined;
   const not = term.op === '!' ? '-' : '';
   const loose = term.op === '~' ? '*' : '';
   if (term.kind === 'about') return term.values.length === 1 ? `${not}~${term.values[0]}` : undefined;

@@ -6,7 +6,7 @@ import {
   type NetworkWire,
 } from './network';
 import {
-  hexToRgba, linkArrows, linkColors, pointColors, pointSizes, positionsById, seedPositions,
+  hexToRgba, linkArrows, linkColors, pointColors, pointShapes, pointSizes, positionsById, seedPositions,
   visibility,
 } from './channels';
 
@@ -190,6 +190,8 @@ describe('channels', () => {
 
   test('occurrences stay small; the engine size hint scales', () => {
     const s = pointSizes(net);
+    const shapes = pointShapes(net);
+    expect([...net.kind].every((k, i) => (shapes[i] !== shapes[net.kind.indexOf(0)]) === (k === 1))).toBe(true);
     expect(s[2]).toBeLessThan(s[1]);
     expect(s[3]).toBeGreaterThan(pointSizes(decodeNetwork({
       ...wire, nodes: { ...wire.nodes, size: [null, null, null, null, null] },
@@ -603,6 +605,23 @@ describe('sets', () => {
     expect(r.get('d')!.members).toEqual([]);
     // Most frequent first.
     expect(r.get('a')!.members.map((i) => net.id[i])).toEqual(['ann', 'acme', 'bob']);
+  });
+
+  test('a question is what the run finds for it, and waits while it is asked', async () => {
+    const { asks, describeTerm, evaluateSets } = await import('./sets');
+    const q: import('./sets').Term = { kind: 'query', op: '=', values: ['who:ann where:Rome'] };
+    const found: Record<string, number[]> = {};
+    const run = (terms: import('./sets').Term[]) => evaluateSets([{ id: 'x', terms }], {
+      net, groupMembers: () => undefined, valueAssets: () => undefined, found: (t) => found[t.values[0]],
+    }).get('x')!;
+    expect(run([q]).pending).toBe(true);
+    found['who:ann where:Rome'] = ['ann', 'meet'].map((id) => net.index.get(id)!);
+    expect(run([q]).pending).toBe(false);
+    expect(ids(run([q]).members)).toEqual(['ann', 'meet']);
+    expect(ids(run([q, { kind: 'type', op: '=', values: ['Person'] }]).members)).toEqual(['ann']);
+    expect(ids(run([{ ...q, op: '~' }]).members).length).toBeGreaterThan(2);
+    expect(describeTerm(q, (_, v) => v)).toBe('who:ann where:Rome');
+    expect(asks({ terms: [q] }) && !asks({ terms: [{ ...q, op: '!' }] })).toBe(true);
   });
 
   test('~ on a node, a group or a set takes in what it links to', async () => {

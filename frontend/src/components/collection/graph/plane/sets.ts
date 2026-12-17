@@ -17,6 +17,9 @@
  *           some nodes, by their documents    ≈ like 74 nodes
  *   region  what is drawn inside the set's    ⬚ inside
  *           own room (`rooms.ts`)
+ *   query   what a question finds in the run  ? who:Obama where:Berlin
+ *           (GQL, `lib/query`) — its acts
+ *           and everyone in them
  *
  * and an operator, one keystroke each:
  *
@@ -44,17 +47,18 @@
  * when it has one (`range`; a meaning's reach is the top band of its rank).
  * A ≠ on one takes away by degree, and a strength says how much it counts.
  *
- * Pure: a set and the network in, base node indices out. Value and meaning
- * terms are the one thing the network does not carry — the documents'
+ * Pure: a set and the network in, base node indices out. Value, meaning and
+ * query terms are the one thing the network does not carry — the documents'
  * annotations, the embeddings — and arrive from outside: as asset ids
- * (`SetWorld.valueAssets`), or graded as a field (`SetWorld.weights`). So
+ * (`SetWorld.valueAssets`), graded as a field (`SetWorld.weights`), or as the
+ * nodes a question found (`SetWorld.found`). So
  * does where things are drawn, for a room's inside (`SetWorld.inside`).
  */
 import type { AnchorSpace, Place } from './anchoring';
 import { absent, and, butNot, spread, strength as raise, type Field } from './fields';
 import type { Network } from './network';
 
-export type TermKind = 'type' | 'name' | 'entity' | 'group' | 'place' | 'set' | 'value' | 'about' | 'region';
+export type TermKind = 'type' | 'name' | 'entity' | 'group' | 'place' | 'set' | 'value' | 'about' | 'region' | 'query';
 /** `=` is, `~` loosely, `!` is not. */
 export type TermOp = '=' | '~' | '!';
 /** A value term's number compared — `severity > 7`. */
@@ -92,6 +96,9 @@ export interface Term {
 /** A term that says something: values to match, a number to read, nodes a
  *  meaning is like, or a room to look inside. */
 export const isLive = (t: Term) => t.values.length > 0 || !!t.measure || !!t.like?.length || t.kind === 'region';
+/** A set that asks the run a question. Read by its acts: who is in them, and
+ *  the documents that tell them. */
+export const asks = (set: Pick<NodeSet, 'terms'>) => set.terms.some((t) => t.kind === 'query' && t.op !== '!');
 /** A term that reads a degree rather than a match. */
 export const graded = (t: Term) => !!t.measure || t.kind === 'about';
 /** A meaning's reach as a band of its rank: the closest `share` of the
@@ -132,6 +139,8 @@ export interface SetWorld {
   valueAssets: (term: Term) => ReadonlySet<number> | undefined;
   /** A graded term's field over the network; undefined while it loads. */
   weights?: (term: Term) => Field | undefined;
+  /** The nodes a query term finds; undefined while the run is asked. */
+  found?: (term: Term) => readonly number[] | undefined;
   /** What is drawn inside a set's room in the shown view, over the network:
    *  null where it has no room, undefined until it is read. */
   inside?: (set: string) => Uint8Array | null | undefined;
@@ -253,6 +262,12 @@ function termMask(
         }
       }
       return mask;
+    }
+    case 'query': {
+      const found = world.found?.(term);
+      if (!found) return null;
+      for (const i of found) mask[i] = 1;
+      return loose ? widen(net, mask) : mask;
     }
     case 'region': {
       const m = world.inside ? world.inside(owner) : null;
@@ -488,9 +503,9 @@ export function describeTerm(term: Term, nameOf: (kind: TermKind, value: string)
     return `${term.op === '!' ? 'less ' : ''}${what}, by score`;
   }
   const what = term.kind === 'value' ? fieldLabel(term.field ?? '')
-    : term.kind === 'entity' ? '' : term.kind;
+    : term.kind === 'entity' || term.kind === 'query' ? '' : term.kind;
   if (term.cmp) return `${what} ${term.op === '!' ? 'not ' : ''}${CMP_GLYPH[term.cmp]} ${term.values[0] ?? ''}`.trim();
-  const op = term.kind === 'entity' && term.op === '=' ? '' : OP_GLYPH[term.op];
+  const op = (term.kind === 'entity' || term.kind === 'query') && term.op === '=' ? '' : OP_GLYPH[term.op];
   const values = term.values.map((v) => nameOf(term.kind, v)).join(', ');
   return [what, op, values].filter(Boolean).join(' ');
 }

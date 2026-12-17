@@ -91,6 +91,17 @@ export function pointSizes(net: Network): Float32Array {
   return out;
 }
 
+/** The shapes nodes are drawn in, as the renderer numbers them. */
+const CIRCLE = 0, DIAMOND = 3;
+
+/** What happened is a diamond, what it happened to is a circle — so a meeting
+ *  is told from the people at it without reading either. */
+export function pointShapes(net: Network): Float32Array {
+  const out = new Float32Array(net.size).fill(CIRCLE);
+  for (let i = 0; i < net.size; i++) if (net.kind[i] === OCCURRENCE && net.members[i] === 1) out[i] = DIAMOND;
+  return out;
+}
+
 // ─── Links ──────────────────────────────────────────────────────────────────
 
 const treatment = (net: Network, j: number) =>

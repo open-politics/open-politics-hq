@@ -67,14 +67,14 @@ import {
   TimeDeck, addTerm, anchored, annotationsOf, applyGain, byGroups, describeSet, evaluateSets, fromWords, haloOf, SPREAD,
   gainStops, hexToRgba, joinLight, lightOf, loudest, newSetId, setGain, setHue, spaceOf, toggleLight, unitStops,
   withAnchors, foldWeights, foldMeaning, ranked, graded, reachRange, REACH, onView, bandsOf, strata, fieldLabel,
-  explainNode, describeTerm, isRoom, readsInside, insideOf, roomDocuments, holdRoom, readRoom, betweenOf, betweenKey,
+  asks, explainNode, describeTerm, isRoom, readsInside, insideOf, roomDocuments, holdRoom, readRoom, betweenOf, betweenKey,
   DrawRoom,
   type AnchorMark, type Room, type DeckApi, type Field, type Term, type Gain, type GainKind, type Light, type LightKind, type NodeSet, type Pull,
   type Surface, type TermKind,
   byPlace, byTime, cellOf, collapse, degree, expandedKeys, expansionOf, findNodes, groupPath, headsOf,
   groupsAt, groupColors, identity, inheritFrom, keyIndex, linkArrows, linkColors, linkStrength, linkWidths, merge,
   nodeKey,
-  linksOf, louvain, membersOf, neighbours, nodeTimes, pointColors, pointSizes, positionsById,
+  linksOf, louvain, membersOf, neighbours, nodeTimes, pointColors, pointShapes, pointSizes, positionsById,
   publishedAt, topHues, topLevel, topRanks, typeCounts, visibility,
   annotationsWhen, ownIn, presenceOf, presentIn, sliceSpan,
   type Communities, type Expansion, type Grain, type Network, type Palette, type PlaneHandle, type PlacePreset,
@@ -112,6 +112,10 @@ const BUDGETS: Array<{ value: string; label: string; title: string }> = [
 const MIN_GROUP = 3;
 /** Names around a selection — beyond these, the highlight says it. */
 const NAMED = 28;
+/** An answer's, where they fit. */
+const ANSWER_NAMED = 120;
+/** An act's radius in an answer, at least. */
+const ACT_SIZE = 4.5;
 /** Rows in each list. */
 const LISTED = 60;
 /** One step of a playing window. */
@@ -150,17 +154,20 @@ const NO_LIGHTS: Light[] = [];
 
 /** A config value edited continuously — a slider, a drag — held locally and
  *  saved once the hand rests, so a drag is one write, not sixty a second. */
-function useDraft<T>(saved: T, save: (v: T) => void, ms = 350): [T, (v: T) => void] {
+function useDraft<T>(saved: T, save: (v: T) => void, ms = 350): [T, (v: T | ((now: T) => T)) => void] {
   const [draft, setDraft] = useState<T | null>(null);
+  const now = useRef(saved);
+  now.current = draft ?? saved;
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const saveRef = useRef(save);
   saveRef.current = save;
   useEffect(() => { setDraft(null); }, [saved]);
   useEffect(() => () => clearTimeout(timer.current), []);
-  const set = useCallback((v: T) => {
-    setDraft(v);
+  const set = useCallback((v: T | ((now: T) => T)) => {
+    const next = now.current = typeof v === 'function' ? (v as (now: T) => T)(now.current) : v;
+    setDraft(next);
     clearTimeout(timer.current);
-    timer.current = setTimeout(() => saveRef.current(v), ms);
+    timer.current = setTimeout(() => saveRef.current(next), ms);
   }, [ms]);
   return [draft ?? saved, set];
 }
@@ -246,6 +253,16 @@ export function NetworkPanel({
   const spread = config.view?.spread ?? false;
   const slicing = deep && (config.view?.slicer ?? false);
 
+  // ── What is looked at: a node or group, a set, a place — and what stays lit ─
+  const [selection, setSelectionState] = useState<Selection>(null);
+  const [openAsset, setOpenAsset] = useState<number | null>(null);
+  const select = useCallback((s: Selection) => {
+    setSelectionState(s);
+    setOpenAsset(null);
+  }, []);
+  const [lights, setLights] = useDraft<Light[]>(
+    (config.view?.lights as Light[] | undefined) ?? NO_LIGHTS, (lights) => setView({ lights }));
+
   // ── Groups ────────────────────────────────────────────────────────────────
   // Found afresh in each network; what goes on from the last one keeps its name
   // and its hue, so a growing graph does not change colours under the reader.
@@ -307,7 +324,15 @@ export function NetworkPanel({
   }, [base]);
   const valueTerms = useValueTerms({
     infospaceId, runId, terms: allTerms, version: stream.version, names: raw?.name, documentsOf,
+    mergeMaps: panel.merge_maps as any,
   });
+  // A question is answered with the network's own nodes, wherever the
+  // resolver's merges have put them; what has not come in yet joins when it does.
+  const foundNodes = useCallback((t: Term) => {
+    const ids = valueTerms.answers(t);
+    if (!ids || !raw || !merged) return undefined;
+    return ids.flatMap((id) => { const i = raw.index.get(id); return i === undefined ? [] : [merged.unitOf[i]]; });
+  }, [raw, merged, valueTerms.answers]);
   // A graded term's weights per annotation, folded once per network onto its
   // nodes — the field a set's degree is made of (`plane/fields`).
   // Folded on the network as it came, then carried through the resolver's
@@ -347,9 +372,10 @@ export function NetworkPanel({
     groupMembers: (head) => groupByHead(head)?.members,
     valueAssets: valueTerms.lookup,
     weights: weightsOf,
+    found: foundNodes,
     inside: (id) => (roomIds.has(id) ? insides.get(id) : null),
   }) : new Map<string, { members: number[]; pending: boolean; weight?: Field }>()),
-  [base, definitions, groupByHead, valueTerms.lookup, weightsOf, roomIds, insides]);
+  [base, definitions, groupByHead, valueTerms.lookup, weightsOf, foundNodes, roomIds, insides]);
   const hueOf = useCallback((id: string) => setHue(Math.max(0, sets.findIndex((x) => x.id === id))), [sets]);
 
   // Each set's halo (`sets.haloOf`): its members by their degree, what they
@@ -413,14 +439,24 @@ export function NetworkPanel({
     for (const id of ids) for (const i of setResults.get(id)?.members ?? []) out.add(i);
     return out;
   }, [sets, setResults]);
-  // Among groups, what an anchor pulls or a set shows alone is drawn as
-  // itself, so it can move and be read.
+  // An answer is read node by node: while a question is looked at or kept lit,
+  // what it found comes out of its groups, and the groups stay around it.
+  const answered = useMemo(() => {
+    const out = new Set<number>();
+    for (const x of definitions) {
+      const on = (selection?.kind === 'set' && selection.id === x.id) || lights.some((l) => l.kind === 'set' && l.key === x.id);
+      if (on && asks(x)) for (const i of setResults.get(x.id)?.members ?? []) out.add(i);
+    }
+    return out.size ? out : null;
+  }, [definitions, selection, lights, setResults]);
+  // Among groups, what an anchor pulls, a set shows alone or a question found
+  // is drawn as itself, so it can move and be read.
   const loose = useMemo(() => {
-    if (core !== 'groups' || (!pulls.length && !alone)) return undefined;
+    if (core !== 'groups' || (!pulls.length && !alone && !answered)) return undefined;
     const out = anchored(pulls);
-    if (alone && alone.size <= LOOSE_LIMIT) alone.forEach((i) => out.add(i));
+    for (const own of [alone, answered]) if (own && own.size <= LOOSE_LIMIT) own.forEach((i) => out.add(i));
     return out;
-  }, [core, pulls, alone]);
+  }, [core, pulls, alone, answered]);
 
   // ── What the plane draws ──────────────────────────────────────────────────
   const view = useMemo(() => {
@@ -496,8 +532,6 @@ export function NetworkPanel({
     [base, view, gains, groupKeyOf, haloOfSet]);
 
   // ── Light: rows kept lit with their direct links ──────────────────────────
-  const [lights, setLights] = useDraft<Light[]>(
-    (config.view?.lights as Light[] | undefined) ?? NO_LIGHTS, (lights) => setView({ lights }));
   const isLit = (kind: LightKind, key: string) => lights.some((l) => l.kind === kind && l.key === key);
   const light = (kind: LightKind, key: string) => setLights(toggleLight(lights, kind, key));
   const litParts = useMemo(() => {
@@ -538,6 +572,11 @@ export function NetworkPanel({
       for (let j = 0; j < net.links; j++) links[4 * j + 3] *= 0.3;
     }
     const sizes = pointSizes(net);
+    // An answer is read by its acts, so they are as large as a name needs.
+    if (view && answered) for (const i of answered) {
+      const u = view.unitOf[i];
+      if (net.kind[u] === 1) sizes[u] = Math.max(sizes[u], ACT_SIZE);
+    }
     if (stops) applyGain(net, stops, { sizes, colors, linkColors: links });
     // A lit set wears its hue, so two lit at once can be told apart.
     for (const part of litParts) {
@@ -548,12 +587,13 @@ export function NetworkPanel({
     return {
       colors,
       sizes,
+      shapes: pointShapes(net),
       linkColors: links,
       linkWidths: linkWidths(net),
       linkArrows: linkArrows(net),
       linkStrength: linkStrength(net),
     };
-  }, [net, palette, core, groupHueOf, streamOf, quiet, geography, deep, deepColor, stops, litParts, hueOf]);
+  }, [net, view, answered, palette, core, groupHueOf, streamOf, quiet, geography, deep, deepColor, stops, litParts, hueOf]);
   const planeLook = useMemo(() => ({
     ...planeConfig,
     pointGreyoutOpacity: quiet ? 0.03 : 0.12,
@@ -569,35 +609,34 @@ export function NetworkPanel({
   // too — and the point on a map or a flat timeline, so the default follows
   // the view until the reader says.
   const showIsolated = config.view?.isolated ?? (core !== 'groups' && !deep);
-  const aloneUnits = useMemo(() => {
-    if (!alone || !view) return null;
+  /** The drawn units that hold these nodes. */
+  const holding = useCallback((own: ReadonlySet<number> | null) => {
+    if (!own || !view) return null;
     const out = new Uint8Array(view.net.size);
-    alone.forEach((i) => { out[view.unitOf[i]] = 1; });
+    own.forEach((i) => { out[view.unitOf[i]] = 1; });
     return out;
-  }, [alone, view]);
+  }, [view]);
+  const aloneUnits = useMemo(() => holding(alone), [holding, alone]);
+  const answeredUnits = useMemo(() => holding(answered), [holding, answered]);
   const visible = useMemo(() => {
     if (!net) return null;
     const v = visibility(net, hidden);
     const include = viewArrangement?.include;
     for (let i = 0; i < net.size; i++) {
-      if (!showOccurrences && net.kind[i] === 1) v[i] = 0;
-      if (!showIsolated && net.members[i] === 1 && degree(net, i) === 0) v[i] = 0;
+      // What a question found is drawn, whatever is left out otherwise.
+      if (answeredUnits?.[i]) v[i] = 1;
+      else if (!showOccurrences && net.kind[i] === 1) v[i] = 0;
+      else if (!showIsolated && net.members[i] === 1 && degree(net, i) === 0) v[i] = 0;
       if (include && !include[i] && !pulledUnits?.has(i)) v[i] = 0;
       if (aloneUnits && !aloneUnits[i]) v[i] = 0;
     }
     return v;
-  }, [net, hidden, showOccurrences, showIsolated, viewArrangement, pulledUnits, aloneUnits]);
+  }, [net, hidden, showOccurrences, showIsolated, viewArrangement, pulledUnits, aloneUnits, answeredUnits]);
 
-  // ── Selection: a node or group, a place — and, in time, a window ──────────
-  const [selection, setSelectionState] = useState<Selection>(null);
-  const [openAsset, setOpenAsset] = useState<number | null>(null);
+  // ── A time window, beside the selection ───────────────────────────────────
   const [hover, setHover] = useState<number | null>(null);
   const [win, setWin] = useState<TimeWindow>(null);
   const [playing, setPlaying] = useState(false);
-  const select = useCallback((s: Selection) => {
-    setSelectionState(s);
-    setOpenAsset(null);
-  }, []);
 
   // ── Marks: labels gathered by shift-click, to merge by hand ───────────────
   const [marks, setMarks] = useState<string[]>([]);
@@ -665,11 +704,24 @@ export function NetworkPanel({
       const units = [...new Set(members.map((i) => view.unitOf[i]))].filter((u) => !visible || visible[u]);
       const inSet = new Set(units);
       const links: number[] = [];
-      for (let j = 0; j < net.links; j++) if (inSet.has(net.source[j]) && inSet.has(net.target[j])) links.push(j);
-      const terms = definitions.find((d) => d.id === selection.id)?.terms;
+      const part = new Map<number, number>();
+      for (let j = 0; j < net.links; j++) {
+        const s = net.source[j], t = net.target[j];
+        if (!inSet.has(s) || !inSet.has(t)) continue;
+        links.push(j);
+        part.set(s, (part.get(s) ?? 0) + 1);
+        part.set(t, (part.get(t) ?? 0) + 1);
+      }
+      const terms = definitions.find((d) => d.id === selection.id)?.terms ?? [];
+      const key = `set:${selection.id}:${JSON.stringify(terms)}`, highlight = { points: units, links };
+      if (!asks({ terms })) return { key, nodes: units, highlight, named: units.slice(0, NAMED) };
+      // An answer is named by its part in it — who is in most of its acts,
+      // then the acts — and told by the documents of the acts, not by
+      // everything its people are ever in.
+      const told = members.filter((i) => view.base.kind[i] === 1);
       return {
-        key: `set:${selection.id}:${JSON.stringify(terms)}`, nodes: units,
-        highlight: { points: units, links }, named: units.slice(0, NAMED),
+        key, nodes: units, highlight, told: told.length ? told : members,
+        named: [...units].sort((a, b) => (part.get(b) ?? 0) - (part.get(a) ?? 0)).slice(0, ANSWER_NAMED),
       };
     }
     const set = place?.nodes ?? windowNodes;
@@ -751,8 +803,8 @@ export function NetworkPanel({
         ? annotationsWhen(net, subject.nodes, timeline.grain, from, win[1])
         : annotationsOf(net, subject.nodes.filter((i) => ownIn(net, i, timeline.grain, from, win[1])));
     }
-    return annotationsOf(net, subject.nodes);
-  }, [net, subject, presence, timeline, win, timeChoice.source]);
+    return view && 'told' in subject && subject.told ? annotationsOf(view.base, subject.told) : annotationsOf(net, subject.nodes);
+  }, [net, view, subject, presence, timeline, win, timeChoice.source]);
   const pages = useAssetPages(
     // A growing graph has ever more behind the same thing.
     annotations && subject ? `network:${infospaceId}:${runId}:${stream.shownKey}:${core}:${subject.key}:${annotations.length}` : null,
@@ -807,6 +859,38 @@ export function NetworkPanel({
     setPendingFrame(base.id[i]);
   }, [base, reveal, select]);
 
+  // A question just asked: the camera goes to the answer once it is drawn,
+  // again when the layout has made room for it, and when a growing network is
+  // whole — until the reader moves it themselves.
+  const [going, setGoing] = useState<{ id: string; moves: number } | null>(null);
+  const answerDrawn = useRef<number[]>([]);
+  answerDrawn.current = subject?.nodes ?? [];
+  const isDrawn = answerDrawn.current.length > 0;
+  useEffect(() => {
+    if (!going) return;
+    if (selection?.kind !== 'set' || selection.id !== going.id) { setGoing(null); return; }
+    if (!isDrawn) return;
+    const look = () => {
+      if (plane.current?.moves === going.moves) plane.current.frame(answerDrawn.current, 700);
+    };
+    const first = setTimeout(look, 200);
+    const then = setTimeout(() => { look(); if (stream.whole) setGoing(null); }, 2800);
+    return () => { clearTimeout(first); clearTimeout(then); };
+  }, [going, selection, isDrawn, stream.whole]);
+  /** Ask the run a question and look at its answer, in the network as it
+   *  stands. A question stays as a set; asked again, it is the same one. */
+  const ask = (q: string, name?: string) => {
+    let id = newSetId();
+    setSets((xs) => {
+      const asked = xs.find((x) => x.terms.length === 1 && x.terms[0].kind === 'query' && x.terms[0].values[0] === q);
+      if (asked) id = asked.id;
+      return asked ? xs : [...xs, { id, name: name || undefined, terms: [{ kind: 'query', op: '=', values: [q] }] }];
+    });
+    select({ kind: 'set', id });
+    setGoing({ id, moves: plane.current?.moves ?? 0 });
+    root.current?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+  };
+
   const lastClick = useRef<{ i: number; at: number } | null>(null);
   // A click on a pile — nodes drawn over one another — asks which one.
   const [stack, setStack] = useState<{ nodes: number[]; at: [number, number] } | null>(null);
@@ -859,6 +943,11 @@ export function NetworkPanel({
   };
 
   useSurfaceCommands('graph', {
+    ask: (p) => {
+      if (p?.run_id != null && Number(p.run_id) !== ownRunId) return false;
+      const q = String(p?.q ?? '').trim();
+      if (q) ask(q, String(p?.name ?? '').trim());
+    },
     query: (p) => setDraft(String(p?.q ?? '')),
     focus: (p) => {
       const name = String(p?.name ?? '').trim();
@@ -866,7 +955,7 @@ export function NetworkPanel({
       if (hit != null) goToBase(hit);
     },
     clearQuery: () => setConfig({ q: null }),
-  });
+  }, { showing: ownRunId });
 
   // ── Time: playing a window ────────────────────────────────────────────────
   useEffect(() => {

@@ -1221,7 +1221,7 @@ export interface NetworkView {
     id: string;
     name?: string;
     terms: Array<{
-      kind: 'type' | 'name' | 'entity' | 'group' | 'place' | 'set' | 'value' | 'about' | 'region';
+      kind: 'type' | 'name' | 'entity' | 'group' | 'place' | 'set' | 'value' | 'about' | 'region' | 'query';
       op: '=' | '~' | '!';
       values: string[];
       field?: string;

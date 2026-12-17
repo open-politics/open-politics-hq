@@ -13,12 +13,13 @@
  * too, `about` its phrases, with the network's names: the answer weighs the
  * documents by their chunks and the names by their own vectors. A meaning
  * like some nodes — a held room — goes as the documents mostly about them
- * (`plane/rooms.roomDocuments`). Each
+ * (`plane/rooms.roomDocuments`). A question (`who:Obama where:Berlin`) is
+ * asked of `…/network/find`, which answers with the nodes it finds. Each
  * distinct term is asked once per version of the network — a live run's
  * next graph asks again.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { NetworkService, type Weights } from '@/client';
+import { NetworkService, type MergeMap, type Weights } from '@/client';
 import type { Term } from '@/components/collection/graph/plane';
 
 /** `≠` is asked as `=` — the set takes the answer away; a comparison as
@@ -26,23 +27,27 @@ import type { Term } from '@/components/collection/graph/plane';
 const asked = (t: Term) => t.cmp ?? (t.op === '~' ? '~' : '=');
 /** One answer per question: a meaning's reach, basis and strength are read
  *  from the same answer. */
-export const valueKey = (t: Term) => t.kind === 'about'
+export const valueKey = (t: Term) => t.kind === 'query' ? `\u0001query\u0001${[...t.values].sort().join('\u0002')}`
+  : t.kind === 'about'
   ? `\u0001about\u0001${[...t.values].sort().join('\u0002')}\u0003${[...(t.like ?? [])].sort().join('\u0002')}`
   : t.measure
     ? `${t.field ?? ''}\u0001measure`
     : `${t.field ?? ''}\u0001${asked(t)}\u0001${[...t.values].sort().join('\u0002')}`;
 
 export function useValueTerms({
-  infospaceId, runId, terms, version, names, documentsOf,
+  infospaceId, runId, terms, version, names, documentsOf, mergeMaps,
 }: {
   infospaceId: number; runId: number; terms: readonly Term[]; version: string | number | null;
   /** The network's node names — what a meaning weighs on the *said* basis. */
   names?: readonly string[];
   /** The documents a meaning like these nodes is made of. */
   documentsOf?: (ids: readonly string[]) => number[];
+  /** The panel's own aliases — a question finds a name under each of them. */
+  mergeMaps?: MergeMap[];
 }) {
   const [found, setFound] = useState<ReadonlyMap<string, ReadonlySet<number>>>(new Map());
   const [weighed, setWeighed] = useState<ReadonlyMap<string, Weights>>(new Map());
+  const [nodes, setNodes] = useState<ReadonlyMap<string, readonly string[]>>(new Map());
   const [error, setError] = useState<string | null>(null);
   const asking = useRef(new Set<string>());
   // Answers to an earlier network are dropped on arrival.
@@ -56,6 +61,7 @@ export function useValueTerms({
     generation.current++;
     setFound(new Map());
     setWeighed(new Map());
+    setNodes(new Map());
     asking.current = new Set();
     answered.current = new Set();
   }, [infospaceId, runId]);
@@ -66,6 +72,7 @@ export function useValueTerms({
   }, [version]);
 
   const wanted = terms.filter((t) => (t.kind === 'value' && t.field && (t.values.length || t.measure))
+    || (t.kind === 'query' && t.values.length)
     || (t.kind === 'about' && (t.values.length || (t.like?.length && documentsOf))));
   const keys = [...new Set(wanted.map(valueKey))].sort().join('\n');
   useEffect(() => {
@@ -74,6 +81,22 @@ export function useValueTerms({
       const key = valueKey(t);
       if (answered.current.has(key) || asking.current.has(key)) continue;
       asking.current.add(key);
+      if (t.kind === 'query') {
+        Promise.all(t.values.map((q) => NetworkService.networkFind({
+          infospaceId, runId, requestBody: { q, merge_maps: mergeMaps ?? [] },
+        }))).then((answers) => {
+          if (gen !== generation.current) return;
+          answered.current.add(key);
+          asking.current.delete(key);
+          setNodes((m) => new Map(m).set(key, answers.flatMap((r) => r.nodes)));
+          setError(null);
+        }).catch((err: any) => {
+          if (gen !== generation.current) return;
+          asking.current.delete(key);
+          setError(err?.body?.detail ?? err?.message ?? 'Could not ask the run');
+        });
+        continue;
+      }
       if (t.measure || t.kind === 'about') {
         NetworkService.networkWeigh({
           infospaceId, runId, requestBody: t.kind === 'about'
@@ -110,11 +133,13 @@ export function useValueTerms({
       });
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [keys, found, weighed, infospaceId, runId]);
+  }, [keys, found, weighed, nodes, infospaceId, runId]);
 
   const lookup = useCallback((t: Term) => found.get(valueKey(t)), [found]);
   /** A graded term's weights per annotation and their scale; undefined while
    *  they load. */
   const weights = useCallback((t: Term) => weighed.get(valueKey(t)), [weighed]);
-  return { lookup, weights, error };
+  /** The ids of the nodes a question found; undefined while it is asked. */
+  const answers = useCallback((t: Term) => nodes.get(valueKey(t)), [nodes]);
+  return { lookup, weights, answers, error };
 }

@@ -58,7 +58,7 @@ const compact = (n: number) => (n >= 10_000 ? `${Math.round(n / 1000)}k` : n >= 
 
 /** Each kind of offer at a glance, in a column of its own. */
 const GLYPH: Record<TermKind, string> = {
-  entity: '●', name: '∗', type: '◇', group: '◎', place: '⌖', set: '▢', value: 'ƒ', about: '≈', region: '⬚',
+  entity: '●', name: '∗', type: '◇', group: '◎', place: '⌖', set: '▢', value: 'ƒ', about: '≈', region: '⬚', query: '?',
 };
 const glyphOf = (s: Suggestion) => (s.kind === 'field' ? 'ƒ' : s.kind === 'text' ? '›' : s.typed ? '↵' : GLYPH[s.term.kind]);
 
@@ -259,7 +259,7 @@ function TermChip({
 }) {
   const about = term.kind === 'about';
   const region = term.kind === 'region';
-  const what = term.kind === 'value' ? fieldLabel(term.field ?? '') : term.kind === 'entity' || about || region ? null : term.kind;
+  const what = term.kind === 'value' ? fieldLabel(term.field ?? '') : term.kind === 'entity' || about || region || term.kind === 'query' ? null : term.kind;
   return (
     <span className="inline-flex h-5 max-w-full items-center rounded bg-hud-sunken text-[10.5px]"
           onClick={(e) => e.stopPropagation()}>
@@ -274,7 +274,8 @@ function TermChip({
                 : term.op === '~' ? 'loosely (∗) — click: is not' : 'is not — click: is'}
               className="px-1 font-mono text-hud-fg hover:bg-hud-line">
         {about ? (term.op === '!' ? '≠≈' : '≈') : region ? (term.op === '!' ? '≠⬚' : '⬚')
-          : term.cmp ? `${term.op === '!' ? 'not ' : ''}${CMP_GLYPH[term.cmp]}` : OP_GLYPH[term.op]}
+          : term.cmp ? `${term.op === '!' ? 'not ' : ''}${CMP_GLYPH[term.cmp]}`
+          : term.kind === 'query' && term.op === '=' ? '?' : OP_GLYPH[term.op]}
       </button>
       {region && (
         <button type="button" onClick={() => onDrop('')} title="Take this off — the room then holds what the set has"
