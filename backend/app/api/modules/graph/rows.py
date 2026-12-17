@@ -487,7 +487,7 @@ def _cell(v: Any, node_id: Any, entity_type: str | None = None) -> Any:
     return v
 
 
-def _grounds(el: dict[str, Any]) -> dict[str, Any] | None:
+def grounds(el: dict[str, Any]) -> dict[str, Any] | None:
     """The row's justification, in the one shape every surface renders.
 
     Justification belongs to a **row**, not to a node. Hanging it on nodes is

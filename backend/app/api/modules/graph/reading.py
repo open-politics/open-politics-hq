@@ -84,6 +84,7 @@ def configure(
     # node names that returns a plausible handful of nodes and no error.
     chans = parse_channels(q or "")
     parsed = gql_mod.parse(chans.rest)
+    parsed.known = [aq.known_as(group) for group in parsed.seeds]
 
     # An unconfigured graph gets the document rung derived too. An explicit
     # setting always wins.

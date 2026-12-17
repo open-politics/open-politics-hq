@@ -1244,7 +1244,7 @@ def _one_table(source, proj, show, limit, cursor, notes) -> dict:
             # was the one link the whole two-surface design turns on.
             "nodeId": _row_node_id(proj, it),
             "cells": rowmod.cells_for(it["element"], columns, _node_id),
-            "justification": rowmod._grounds(it["element"]),
+            "justification": rowmod.grounds(it["element"]),
         }
         for it in items
     ]

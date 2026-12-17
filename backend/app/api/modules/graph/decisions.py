@@ -40,7 +40,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm.attributes import flag_modified
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from app.api.modules.foundation_service_providers.logic import Answer, Choice, Noul
 from app.api.modules.graph.candidates import Candidate, Entity, Group, candidate_groups, fold, pair_key
@@ -387,6 +387,32 @@ def _names(row: EntityDecision) -> tuple[str, str, str]:
     kept, other = (row.a_name, row.b_name) if row.keep != "b" else (row.b_name, row.a_name)
     kept_type = row.a_type if row.keep != "b" else row.b_type
     return row.name or kept, other, kept_type
+
+
+def merged(session: Session, run_ids: Sequence[int]) -> dict[tuple[str, str], tuple[str, str]]:
+    """Every label the runs' merges in effect take in → the one it goes by, as
+    (name, type), through chains — what the network folds into one node, for
+    whoever reads the rows themselves."""
+    rows = session.exec(
+        select(EntityDecision)
+        .where(col(EntityDecision.run_id).in_(run_ids), EntityDecision.status == "merged")
+        .order_by(col(EntityDecision.decided_at), col(EntityDecision.id))
+    ).all() if run_ids else []
+    into: dict[tuple[str, str], tuple[str, str]] = {}
+
+    def head(label: tuple[str, str]) -> tuple[str, str]:
+        while into.get(label, label) != label:
+            label = into[label]
+        return label
+
+    goes_by: dict[tuple[str, str], tuple[str, str]] = {}
+    for row in rows:
+        a, b = head((row.a_name, row.a_type)), head((row.b_name, row.b_type))
+        keep, other = (b, a) if row.keep == "b" else (a, b)
+        into[other] = into[keep] = keep
+        name, _, kept_type = _names(row)
+        goes_by[keep] = (name, row.type or kept_type)
+    return {label: goes_by[head(label)] for label in into}
 
 
 def _canon_merge(session: Session, canon_id: int, row: EntityDecision) -> dict[str, Any]:

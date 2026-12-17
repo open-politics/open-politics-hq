@@ -100,6 +100,11 @@ class SectionPlan:
     place_candidates: tuple[str, ...] = ()
     frame: str | None = None
     """The section's declared frame — ``interest`` sections are never placed."""
+    fields: Mapping[str, str] = field(default_factory=dict, repr=False)
+    """Every field of one row, however deep, against the row → its shape."""
+    names: Mapping[str, str | None] = field(default_factory=dict, repr=False)
+    """Those that name something → the frame of the roster they draw on: a
+    place, a motive, an occasion. None is someone or something."""
 
     def relative(self, path: str) -> str:
         """``document.events[*].at`` → ``at``, against this section's rows."""
@@ -160,6 +165,12 @@ def _framed_elsewhere(node: FieldNode, frames: Mapping[str, str]) -> bool:
     it is no candidate. Declared, so no word list needed."""
     targets = [f"{node.section}.{t}" for t in node.ref_targets]
     return bool(targets) and all(frames.get(t) not in (None, "geo") for t in targets)
+
+
+def _drawn_from(node: FieldNode, frames: Mapping[str, str]) -> str | None:
+    """The frame every roster an entity field refers to shares, if they do."""
+    found = {frames.get(f"{node.section}.{t}") for t in node.ref_targets}
+    return found.pop() if len(found) == 1 else None
 
 
 def _place_candidates(nodes: list[FieldNode], frames: Mapping[str, str]) -> tuple[str, ...]:
@@ -271,6 +282,7 @@ def plan_schema(
                         "structural")
 
         own_candidates = (path,) if node.shape == "array_entity" else ()
+        deep = [(n.path[len(path) + 1:], n) for n in smap.fields if n.path.startswith(f"{path}.")]
         sections.append(SectionPlan(
             key=key, schema_id=schema_id, path=path,
             label=strip_explosions(path).rsplit(".", 1)[-1], kind="section",
@@ -279,6 +291,8 @@ def plan_schema(
             place_candidates=() if frame == "interest"
             else own_candidates + _place_candidates(inner, frames),
             frame=frame,
+            fields={rel: n.shape for rel, n in deep},
+            names={rel: _drawn_from(n, frames) for rel, n in deep if n.is_entity},
         ))
 
     return SchemaPlan(schema_id=schema_id, name=name, smap=smap,

@@ -313,6 +313,7 @@ def unresolved_sections(q: "ChannelQuery", projections: list[Any]) -> list[str]:
 FILTER_PREFIXES: frozenset[str] = frozenset({
     "type", "predicate", "pred", "field", "role", "kind", "serves",
     "after", "before", "from", "hops", "near",
+    "who", "what", "where", "when", "says",
 })
 
 #: Placement values, in the order a UI should offer them. Mirrors the layer

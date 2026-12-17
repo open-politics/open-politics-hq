@@ -13,6 +13,46 @@
   ],
   "tokens": [
     {
+      "token": "who:<name>",
+      "tier": 1,
+      "hint": "Rows that name someone or something, in any of their roles.",
+      "semantics": "Whole words, any case, accents optional — `who:Obama` is every Obama, `who:\"Barack Obama\"` is one. Separate `who:` tokens INTERSECT (rows naming both); commas inside one unite. Read off the fields the schema links, whatever it calls them.",
+      "example": "who:\"Barack Obama\" who:\"Angela Merkel\"",
+      "values": "entity names"
+    },
+    {
+      "token": "what:<kind>",
+      "tier": 1,
+      "hint": "What a row says it is — its kind, its predicate or its section.",
+      "semantics": "A part of the word is enough: `what:meet` is `meeting` too.",
+      "example": "what:meeting,visit",
+      "values": "kinds"
+    },
+    {
+      "token": "where:<place>",
+      "tier": 1,
+      "hint": "Rows that say they happened there.",
+      "semantics": "The row's own place, never its document's. A row that gives none is left out.",
+      "example": "where:Berlin",
+      "values": "place names"
+    },
+    {
+      "token": "when:<date>",
+      "tier": 1,
+      "hint": "Rows dated to it — a year, a month, a day, or a range.",
+      "semantics": "The row's own date, and STRICT where `after:` and `before:` are not: a row that gives none is left out.",
+      "example": "when:2024..2026-03",
+      "values": null
+    },
+    {
+      "token": "says:<text>",
+      "tier": 1,
+      "hint": "Rows with these words anywhere in them, the quote included.",
+      "semantics": null,
+      "example": "says:\"nuclear power\"",
+      "values": null
+    },
+    {
       "token": "<text>",
       "tier": 2,
       "hint": "Free text — substring match on node names.",

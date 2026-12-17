@@ -282,7 +282,7 @@ def test_grounds_never_become_a_column():
 
 
 def test_grounds_are_read_from_either_shape():
-    got = rows._grounds(
+    got = rows.grounds(
         {"justification": {"reasoning": "why", "text_spans": [{"text_snippet": "q"}]}},
     )
     assert got == {"reasoning": "why", "quote": "q"}

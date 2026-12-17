@@ -295,9 +295,9 @@ GraphAtom = TripletRow | NodeRow
 class GraphSource(Protocol):
     """Iterator shape that ``stream_graph`` consumes."""
 
-    def windows(self, size: int) -> Iterator[tuple[int, list[GraphAtom]]]:
-        """Read the source a window at a time: how many of its rows went into
-        each, and their atoms."""
+    def windows(self, size: int | None) -> Iterator[tuple[int, list[GraphAtom]]]:
+        """Read the source a window at a time, of at most *size* of its rows:
+        how many went into each, and their atoms."""
         ...
 
 
@@ -382,6 +382,9 @@ class AnnotationGraphSource:
     _resolved: bool = field(default=False, repr=False)
     """Latch for :meth:`_resolve`. Role inference reads the DB, so it happens
     once per source at read time rather than per projection."""
+    _sections: dict[str, Any] = field(default_factory=dict, repr=False)
+    """Array path → what the schema says one row of it holds
+    (:class:`~app.api.modules.annotation.bindings.SectionPlan`)."""
     _places: dict[tuple, NodePlace] = field(default_factory=dict, repr=False)
     """One :class:`NodePlace` per distinct place claim read so far, shared by
     every node that carries it."""
@@ -491,6 +494,7 @@ class AnnotationGraphSource:
         was read with no roles and skipped entirely. Every projection authored
         in the picker produced zero atoms.
         """
+        from app.api.modules.annotation.bindings import plan_schema
         from app.api.modules.annotation.panel_config import (
             GraphConfig,
             resolve_projections,
@@ -505,9 +509,11 @@ class AnnotationGraphSource:
             edge_weight_field=self.edge_weight_field,
             forward_properties=list(self.forward_properties),
         )
-        self.projections = resolve_projections(cfg, smap=self._schema_map())
+        smap = self._schema_map()
+        self.projections = resolve_projections(cfg, smap=smap)
+        self._sections = {s.path: s for s in plan_schema(0, "", smap).sections}
 
-    def windows(self, size: int) -> Iterator[tuple[int, list[GraphAtom]]]:
+    def windows(self, size: int | None) -> Iterator[tuple[int, list[GraphAtom]]]:
         """Read the run once, a window of annotations at a time.
 
         Every projection is an arm of one scan (:meth:`AnnotationQuery.scan`),
@@ -522,15 +528,19 @@ class AnnotationGraphSource:
             raise TypeError("AnnotationGraphSource.query must be an AnnotationQuery")
 
         self._resolve()
-        arms = [(proj, list(proj.nodes)) for proj in self.projections if self._readable(proj)]
+        arms, where = [], []
+        for proj in filter(self._readable, self.projections):
+            clauses, params = self._row_scope(proj, f"gql{len(arms)}")
+            if "FALSE" not in clauses:    # a section that cannot answer is not read
+                arms.append((proj, list(proj.nodes)))
+                where.append((clauses, params))
         if not arms:
             return
         root = {name: path for name, (level, path) in self._scoped().items() if level == "root"}
 
         readers = [self._reader(proj, roles) for proj, roles in arms]
         scan = self.query.scan(
-            [proj.array_path for proj, _ in arms],
-            where=[self._row_scope(proj, k) for k, (proj, _) in enumerate(arms)],
+            [proj.array_path for proj, _ in arms], where=where, only=self._mentions(),
             root=root, window=size,
         )
         for docs, rows in scan:
@@ -565,10 +575,10 @@ class AnnotationGraphSource:
             )
         return True
 
-    def _row_scope(self, proj: Projection, k: int) -> tuple[list[str], dict[str, Any]]:
-        """GQL tier 1 for arm *k* — compiled against this projection's own
-        predicate accessor, so a field that calls its predicate ``relation``
-        still filters. Rows dropped here never leave Postgres."""
+    def _row_scope(self, proj: Projection, prefix: str = "gql") -> tuple[list[str], dict[str, Any]]:
+        """GQL tier 1 for one projection — compiled against its own bindings,
+        so a field that calls its predicate ``relation`` still filters. Rows
+        dropped here never leave Postgres."""
         if self.gql is None or not self.gql.has_row_scope:
             return [], {}
         from app.api.modules.graph.gql import row_predicate_sql
@@ -576,12 +586,74 @@ class AnnotationGraphSource:
         return row_predicate_sql(
             self.gql,
             _predicate_sql(proj.predicate) if proj.predicate else "NULL",
-            param_prefix=f"gql{k}",
+            param_prefix=prefix,
             # ``doc.`` climbs to the annotation root, and only this class knows
             # which of its paths live on the element — so it supplies the accessor.
             doc_accessor=self._path_accessor,
             section=_section_of(proj.path),
             sections=self._section_names(),
+            ask=self._asked(proj),
+        )
+
+    def _mentions(self) -> list[Any]:
+        """What the question takes a document to say at all."""
+        from app.api.modules.graph.gql import mentions
+
+        if self.gql is None:
+            return []
+        return mentions(self.gql, {w for proj in self.projections for w in self._reads(proj).words})
+
+    def _asked(self, proj: Projection) -> Callable[[Any, str], tuple[list[str], dict[str, Any]]]:
+        """Who, what, where and when, asked of one projection's rows — as the
+        filters they are, compiled where every filter is (``AnnotationQuery``),
+        so a name is found under whatever spelling the run's merges fold."""
+        from app.api.modules.graph.gql import asked
+
+        reads = self._reads(proj)
+
+        def ask(q: Any, prefix: str) -> tuple[list[str], dict[str, Any]]:
+            filters = asked(q, reads)
+            return (["FALSE"], {}) if filters is None else self.query.compile(
+                filters, element_alias="elem", active_explosion=proj.array_path, param_prefix=f"{prefix}_")
+
+        return ask
+
+    def _reads(self, proj: Projection) -> Any:
+        """Which of a row's fields say who, what, where and when: the bindings
+        the graph is drawn by, plus every other field of the row that names
+        something, however deep. The roster it draws on says whether that is a
+        place, an occasion, a motive — or, for the rest, someone."""
+        from app.api.modules.graph.gql import Reads
+
+        plan = self._sections.get(f"{proj.array_path}[*]")
+        names = {path.replace("[*]", ""): frame for path, frame in plan.names.items()} if plan else {}
+        for role in proj.nodes:
+            path = role.path.replace("[*]", "")
+            if not path:          # a roster: the row is the thing it names
+                names[path] = plan.frame if plan else None
+            elif path not in names:
+                names.update(dict.fromkeys(_family(path)))
+        time, place = proj.time, proj.place_binding
+        site = [p.removesuffix(".name") for p in (place.at, place.start, place.end) if p] if place else []
+        what = [p for p in (proj.node_type_path, proj.node_name) if p]
+        if proj.predicate:
+            what += PREDICATE_KEYS if proj.predicate in PREDICATE_KEYS else [proj.predicate]
+        if plan:
+            what += [f for f, shape in plan.fields.items() if shape in ("enum_string", "array_string_enum")]
+
+        def framed(*frames: str | None) -> list[str]:
+            return [p for p, frame in names.items() if frame in frames and p not in site]
+
+        def paths(found: Iterable[str]) -> tuple[str, ...]:
+            row = f"{proj.array_path}[*]"
+            return tuple(f"{row}.{p}" if p else row for p in dict.fromkeys(found))
+
+        return Reads(
+            words=tuple(w for w in (_section_of(proj.path), proj.label, proj.node_type) if w),
+            who=paths(framed(None)),
+            what=paths([*what, *framed("event", "interest")]),
+            where=paths([*site, *framed("geo")]),
+            when=paths(p for p in (time.start or time.at, time.end) if p) if time else (),
         )
 
     def _scoped(self) -> dict[str, tuple[str, str]]:
@@ -880,18 +952,9 @@ class AnnotationGraphSource:
             self.query._apply_conditions(
                 clauses, params, element_alias="elem", active_explosion=arr_path,
             )
-            if self.gql is not None and getattr(self.gql, "has_row_scope", False):
-                from app.api.modules.graph.gql import row_predicate_sql
-                pred_expr = (
-                    _predicate_sql(proj.predicate) if proj.predicate else "NULL"
-                )
-                gq_clauses, gq_params = row_predicate_sql(
-                    self.gql, pred_expr, doc_accessor=self._path_accessor,
-                    section=_section_of(proj.path),
-                    sections=self._section_names(),
-                )
-                clauses.extend(gq_clauses)
-                params.update(gq_params)
+            gq_clauses, gq_params = self._row_scope(proj)
+            clauses.extend(gq_clauses)
+            params.update(gq_params)
             arr_expr, arr_params = jsonb_value_accessor(
                 "a.value", arr_path, param_name="rows_arr",
             )
@@ -1307,6 +1370,11 @@ def _value_at(path: str) -> Callable[[Any], Any]:
     return at
 
 
+def _family(path: str) -> tuple[str, ...]:
+    """A role's path, or every spelling of it when it is a triplet's endpoint."""
+    return next((keys for keys in (SUBJECT_NAME_KEYS, OBJECT_NAME_KEYS) if path in keys), (path,))
+
+
 def _role_value(role: NodeRole) -> Callable[[Any], Any]:
     """A node role's raw value on an element.
 
@@ -1322,14 +1390,8 @@ def _role_value(role: NodeRole) -> Callable[[Any], Any]:
     if not role.path:
         return lambda elem: elem
 
-    family: tuple[str, ...] | None = None
-    if role.path in SUBJECT_NAME_KEYS:
-        family = SUBJECT_NAME_KEYS
-    elif role.path in OBJECT_NAME_KEYS:
-        family = OBJECT_NAME_KEYS
-    if family:
-        keys = family
-
+    keys = _family(role.path)
+    if len(keys) > 1:
         def first(elem: Any) -> Any:
             for k in keys:
                 found = _key(elem, k)
@@ -2277,7 +2339,7 @@ class Growing:
     def __init__(
         self, session: Session, infospace_id: int, source: GraphSource, *,
         top_n_nodes: int | None = 1000, top_n_edges: int | None = 5000,
-        window: int = 500,
+        window: int | None = None,
         shape: Callable[[list[GraphNode], list[GraphEdge]],
                         tuple[list[GraphNode], list[GraphEdge]]] | None = None,
     ) -> None:

@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Literal
@@ -42,6 +44,8 @@ from app.core.filters import (
     NUMBER_PATTERN,
     jsonb_value_accessor,
     merge_case,
+    name_pattern,
+    names_sql,
     parse_explosion,
     parse_explosion_chain,
     safe_array_elements,
@@ -49,6 +53,10 @@ from app.core.filters import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: Annotations in the first window of a scan, and the most in any.
+FIRST_WINDOW = 50
+LARGEST_WINDOW = 20_000
 
 
 # ---------------------------------------------------------------------------
@@ -347,8 +355,9 @@ class AnnotationQuery:
         self._run_ids: list[int] = []
         self._schema_ids: list[int] = []
         self._asset_ids: list[int] = []
-        self._conditions: list[FieldCondition] = []
+        self._filters: list[FilterSet] = []
         self._merge_maps: list[MergeMap] = []
+        self._same: list[set[str]] | None = None
         self._limit: int = 100
         self._cursor: int | None = None
         self._exclude_failed: bool = False
@@ -371,7 +380,10 @@ class AnnotationQuery:
         return self
 
     def filter(self, fs: FilterSet) -> AnnotationQuery:
-        self._conditions.extend(fs.conditions)
+        """Narrow to what meets a set's conditions: all of them, or — its
+        ``logic`` being ``or`` — any. Every call narrows further."""
+        if fs.conditions:
+            self._filters.append(fs)
         return self
 
     def merge(self, mm: MergeMap) -> AnnotationQuery:
@@ -482,7 +494,26 @@ class AnnotationQuery:
         active_explosion: str | None = None,
         param_prefix: str = "",
     ) -> None:
-        """Compile FieldConditions into SQL and append to clauses/params.
+        """This query's own filters as SQL, appended to clauses/params."""
+        own, bound = self.compile(
+            self._filters, annotation_alias=annotation_alias, element_alias=element_alias,
+            active_explosion=active_explosion, param_prefix=param_prefix,
+        )
+        clauses.extend(own)
+        params.update(bound)
+
+    def compile(
+        self,
+        filters: Sequence[FilterSet],
+        *,
+        annotation_alias: str = "a",
+        element_alias: str | None = None,
+        active_explosion: str | None = None,
+        param_prefix: str = "",
+    ) -> tuple[list[str], dict[str, Any]]:
+        """FilterSets as WHERE clauses, one or more per set, to be ANDed — the
+        one place a filter becomes SQL, for this query's own and for whoever
+        asks something more of the rows it is reading (the graph's GQL).
 
         *element_alias* is the SQL alias for the lateral-joined element
         (e.g. ``"elem"``).  A condition whose explosion matches the active
@@ -503,11 +534,20 @@ class AnnotationQuery:
         if active_explosion and "[*]" in active_explosion:
             active_explosion = parse_explosion(active_explosion).array_field
 
-        for i, cond in enumerate(self._conditions):
-            ep = parse_explosion(cond.path)
-            prefix = f"{param_prefix}fc{i}"
+        params: dict[str, Any] = {}
 
-            if ep.is_exploded and element_alias and ep.array_field == active_explosion:
+        def fragment(cond: FieldCondition, prefix: str) -> str:
+            ep = parse_explosion(cond.path)
+            inside = ep.is_exploded and element_alias and ep.array_field == active_explosion
+
+            if cond.operator == "names":
+                # Opens every array on its way itself, from here or the root.
+                frag, frag_params = names_sql(
+                    element_alias if inside else f"{annotation_alias}.value",
+                    ep.remainder if inside else cond.path,
+                    cond.value, prefix, known=self.known_as(cond.value),
+                )
+            elif inside:
                 # Element-level condition on the active lateral-joined array.
                 if "[*]" in (ep.remainder or ""):
                     # The remainder explodes AGAIN — `observations[*].by[*]`
@@ -552,8 +592,34 @@ class AnnotationQuery:
                     cond, f"{annotation_alias}.value", param_prefix=prefix
                 )
 
-            clauses.append(frag)
             params.update(frag_params)
+            return frag
+
+        clauses: list[str] = []
+        k = 0
+        for fs in filters:
+            found = [fragment(c, f"{param_prefix}fc{k + j}") for j, c in enumerate(fs.conditions)]
+            k += len(found)
+            clauses.extend([f"({' OR '.join(found)})"] if fs.logic == "or" and len(found) > 1 else found)
+        return clauses, params
+
+    def known_as(self, names: Any) -> list[str]:
+        """What else these names are known as: the spellings this query's
+        merges, and the runs' own decided ones, hold to be the same."""
+        if self._same is None:
+            from app.api.modules.graph.decisions import merged
+
+            kept: dict[tuple[str, str], set[str]] = {}
+            for (label, _), keep in merged(self._session, self._run_ids).items():
+                kept.setdefault(keep, {keep[0]}).add(label)
+            self._same = [{e.keep, *e.names} for mm in self._merge_maps for e in mm.entries] + [*kept.values()]
+        out: dict[str, None] = {}
+        for name in names if isinstance(names, list) else [names]:
+            asked = re.compile(name_pattern(str(name), edge=r"\b"), re.IGNORECASE)
+            for spellings in self._same:
+                if any(asked.search(s) for s in spellings):
+                    out.update(dict.fromkeys(s for s in sorted(spellings) if not asked.search(s)))
+        return list(out)
 
     def _element_exists_condition(
         self,
@@ -954,13 +1020,13 @@ class AnnotationQuery:
         # reads from self; localising would mean threading state through
         # every helper, which is more change for the same outcome.
         saved = (
-            list(self._schema_ids), list(self._conditions), list(self._merge_maps)
+            list(self._schema_ids), list(self._filters), list(self._merge_maps)
         )
         try:
             if formula.schema_id is not None and not self._schema_ids:
                 self._schema_ids = [formula.schema_id]
-            if formula.filter and formula.filter.conditions:
-                self._conditions.extend(formula.filter.conditions)
+            if formula.filter:
+                self.filter(formula.filter)
             # NOTE: merge_maps were removed from Formula. Callers (e.g.
             # FormulaQuery) compose run/panel/scope merge maps onto the
             # AnnotationQuery via ``aq.merge(mm)`` before invoking
@@ -968,7 +1034,7 @@ class AnnotationQuery:
             # ``formula.merge_maps``.
             return self._compute_relation(formula)
         finally:
-            self._schema_ids, self._conditions, self._merge_maps = saved
+            self._schema_ids, self._filters, self._merge_maps = saved
 
     def _compute_relation(self, formula) -> OutputRelation:
         """The body of ``relation()`` — runs after state has been folded in
@@ -1561,8 +1627,10 @@ class AnnotationQuery:
         sections: Sequence[str],
         *,
         where: Sequence[tuple[list[str], dict[str, Any]]] = (),
+        only: Sequence[FilterSet] = (),
         root: Mapping[str, str] | None = None,
-        window: int = 500,
+        window: int | None = None,
+        beat: float = 1.0,
     ) -> Iterator[tuple[dict[int, tuple[Any, Any, dict[str, Any]]], list[tuple[int, int, int, Any]]]]:
         """Every element of several array sections, whole — the run read once.
 
@@ -1574,7 +1642,15 @@ class AnnotationQuery:
             rows   [(section index, annotation id, ordinality, element)]
                    in (annotation DESC, section, ordinality) order
 
-        **Filtering pushes down; nothing else is selected.** The query's
+        **A window is what is read in a beat.** The first is small; each next
+        is sized by how long the last one took, here and with whoever reads it,
+        up to twice as large, and never above ``window``. So a narrow question
+        is through a large run in a few, and a whole graph comes in steadily on
+        any machine.
+
+        **Filtering pushes down; nothing else is selected.** What the query,
+        and the caller's ``only``, ask of an annotation as a whole is asked
+        once and first: an annotation that fails it is never opened. The other
         conditions compile per section (on the element where they address this
         section's array, by EXISTS where they address another), and ``where``
         adds a caller's own element predicates per section. What a row *says* —
@@ -1584,14 +1660,14 @@ class AnnotationQuery:
         ``root`` names annotation-level paths to read as text, once per
         annotation, across the three storage conventions.
         """
+        rows_of = [fs for fs in self._filters if any("[*]" in c.path for c in fs.conditions)]
+        whole = [fs for fs in (*self._filters, *only) if fs not in rows_of]
         params: dict[str, Any] = {}
         arms: list[str] = []
         for k, path in enumerate(sections):
-            clauses: list[str] = []
-            self._apply_conditions(
-                clauses, params, element_alias="elem", active_explosion=path,
-                param_prefix=f"s{k}_",
-            )
+            clauses, p = self.compile(
+                rows_of, element_alias="elem", active_explosion=path, param_prefix=f"s{k}_")
+            params.update(p)
             if k < len(where):
                 clauses.extend(where[k][0])
                 params.update(where[k][1])
@@ -1634,18 +1710,19 @@ class AnnotationQuery:
             ) AS x
             WHERE {' AND '.join(base)}
         """
-        pages = text(f"""
-            SELECT a.id FROM annotation a
-            WHERE {' AND '.join(base)} AND (CAST(:scan_before AS bigint) IS NULL OR a.id < :scan_before)
-            ORDER BY a.id DESC LIMIT :scan_window
-        """)
-        before: int | None = None
-        size = max(1, window // 10)         # the first rows come soon, then windows grow
-        while True:
-            page = [r[0] for r in self._session.exec(pages.bindparams(
-                **base_params, scan_before=before, scan_window=size)).all()]
-            if not page:
-                return
+        # One statement, run again and again: after a few times Postgres plans
+        # it once for all, without seeing the window, and reads it 50x slower.
+        # Compiling it costs more than running it.
+        self._session.exec(text(
+            "SELECT set_config('plan_cache_mode', 'force_custom_plan', true), set_config('jit', 'off', true)"))
+        asked, p = self.compile(whole, param_prefix="whole_")
+        ids = [r[0] for r in self._session.exec(text(
+            f"SELECT a.id FROM annotation a WHERE {' AND '.join([*base, *asked])} ORDER BY a.id DESC"
+        ).bindparams(**base_params, **p)).all()]
+        window = window or LARGEST_WINDOW
+        size, began = min(FIRST_WINDOW, window), time.monotonic()
+        while page := ids[:size]:
+            del ids[:size]
             docs: dict[int, tuple[Any, Any, dict[str, Any]]] = {}
             rows: list[tuple[int, int, int, Any]] = []
             for ann, arm, ord_, elem, asset_id, asset_time in self._session.exec(
@@ -1659,9 +1736,9 @@ class AnnotationQuery:
             # elements themselves — a window of them outgrows ``work_mem``.
             rows.sort(key=lambda row: (-row[1], row[0], row[2]))
             yield docs, rows
-            if len(page) < size:
-                return
-            before, size = page[-1], min(2 * size, window)
+            now = time.monotonic()
+            pace = beat / max(now - began, 1e-3)
+            began, size = now, max(1, min(window, int(size * min(2, pace))))
 
     # ------------------------------------------------------------------
     # Materialization 4: distinct_values()

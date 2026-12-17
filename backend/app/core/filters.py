@@ -13,8 +13,12 @@ Three concerns live here:
 
 from __future__ import annotations
 
+import json
 import re
+import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Literal
 
 from pydantic import BaseModel, field_validator
@@ -29,7 +33,7 @@ from sqlalchemy import text
 # Valid:   "sentiment", "doc.topics.0", "emails[*].sender",
 #          "doc.emails[*].sender", "a[*].b.c"
 # Invalid: ""; DROP TABLE", "foo[1]", "foo[*][*].bar"
-_SEGMENT_RE = r"[a-zA-Z0-9_]+(?:\[\*\])?"
+_SEGMENT_RE = r"\w+(?:\[\*\])?"
 _PATH_RE = re.compile(rf"^{_SEGMENT_RE}(?:\.{_SEGMENT_RE})*$")
 
 
@@ -54,6 +58,8 @@ Operator = Literal[
     "contains", "not_contains",
     "between",
     "exists", "not_exists",
+    # Someone or something, by name — see :func:`names_sql`.
+    "names",
     # Relational filter family: scope inspection by entity-pair co-occurrence.
     "relational.cooccurs",
 ]
@@ -556,10 +562,14 @@ def condition_sql(
     the array and *column* is the element alias. The path is then only an
     address, not something to read through.
 
+    The path ``$`` is the value as a whole, as text.
+
     Returns ``(sql_fragment, params)`` or raises ValueError for unknown ops.
     """
     if cond.operator == "relational.cooccurs":
         return _cooccurs_sql(cond, column, param_prefix=param_prefix)
+    if cond.operator == "names":
+        return names_sql(column, "" if self_value else cond.path, cond.value, param_prefix)
 
     if self_value:
         field = ""
@@ -598,6 +608,8 @@ def condition_sql(
     # (`exists`/`not_exists` returned above — those test key presence, not value.)
     if self_value:
         acc = scalar_of(column)
+    elif field == "$":
+        acc = f"CAST({column} AS text)"
     else:
         acc, acc_params = jsonb_scalar_accessor(column, field, param_name=f"{pp}_fp")
         params.update(acc_params)
@@ -665,6 +677,81 @@ def condition_sql(
         raise ValueError(f"Unknown operator: {op!r}")
 
     return fragment, params
+
+
+# ---------------------------------------------------------------------------
+# names — someone or something, however the row spells and nests it
+# ---------------------------------------------------------------------------
+
+
+@lru_cache(maxsize=1)
+def _accented() -> dict[str, str]:
+    """Each plain letter with the accented ones written on it."""
+    out: dict[str, str] = {}
+    for code in (*range(0x00C0, 0x0250), *range(0x1E00, 0x1F00)):
+        plain = unicodedata.normalize("NFD", chr(code))[0].lower()
+        if plain.isascii() and plain.isalpha():
+            out[plain] = out.get(plain, plain) + chr(code)
+    for plain, stroked in zip("ldoi", ("łŁ", "đĐ", "øØ", "ı")):   # no accent to take off
+        out[plain] += stroked
+    return out
+
+
+def spelling(name: str) -> str:
+    """A regular expression for a name, accents optional and any spacing."""
+    plain = "".join(c for c in unicodedata.normalize("NFD", name.strip()) if not unicodedata.combining(c))
+    return "".join(
+        "[ _-]+" if c == " " else f"[{_accented()[c.lower()]}]" if c.lower() in _accented()
+        else re.escape(c)
+        for c in re.sub(r"\s+", " ", plain)
+    )
+
+
+def name_pattern(name: str, edge: str = r"\y") -> str:
+    """The same, standing as whole words — ``Iran`` is not in ``Tirana``.
+    ``edge`` is the dialect's word boundary: Postgres' ``\\y``, Python's
+    ``\\b``."""
+    name = name.strip()
+    return (edge if name[:1].isalnum() else "") + spelling(name) + (edge if name[-1:].isalnum() else "")
+
+
+def names_sql(
+    column: str, path: str, names: Any, param_prefix: str = "c", *, known: Iterable[str] = (),
+) -> tuple[str, dict[str, Any]]:
+    """Whether the text or entity at *path* goes by any of *names* — as whole
+    words in it — or is, from end to end, one of the spellings *known* for
+    them: ``Prince Andrew`` may be known as ``Andrew``, and no other Andrew is.
+
+    One jsonpath, under every storage convention (:func:`_path_branches`), and
+    it opens each array on the way itself — so ``by[*]`` and
+    ``participants[*].who`` are one path each, at any depth, and a value that
+    is a name where the schema says entity still counts. At ``$`` the whole
+    value is asked, as the text it is: far cheaper than opening it."""
+    wanted = [str(n) for n in (names if isinstance(names, list) else [names]) if str(n or "").strip()]
+    if not wanted:
+        return "FALSE", {}
+    known = [n for n in known if n.strip()]
+    if path == "$":
+        def written(n: str) -> str:
+            return json.dumps(n, ensure_ascii=False)[1:-1]
+        return f"CAST({column} AS text) ~* {_p(f'{param_prefix}_names')}", {
+            f"{param_prefix}_names": "|".join([
+                *(name_pattern(written(n)) for n in wanted), *(f'"{spelling(written(n))}"' for n in known)]),
+        }
+    keys = path.replace("[*]", "").split(".") if path else []
+    ways = [keys]
+    if len(keys) > 1:
+        ways += [[".".join(keys)], *([keys[1:]] if keys[0] == "document" else [])]
+    patterns = [*map(name_pattern, wanted), *(f"^{spelling(n)}$" for n in known)]
+    like = [f'like_regex {json.dumps(p, ensure_ascii=False)} flag "i"' for p in patterns]
+    test = " || ".join(f"@ {one} || @.name {one}" for one in like)
+    found = " || ".join(
+        "exists(@" + "".join(f".{json.dumps(k, ensure_ascii=False)}[*]" for k in way) + f" ? ({test}))"
+        for way in ways
+    )
+    return f"{column} @? CAST({_p(f'{param_prefix}_names')} AS jsonpath)", {
+        f"{param_prefix}_names": f"$ ? ({found})",
+    }
 
 
 # ---------------------------------------------------------------------------

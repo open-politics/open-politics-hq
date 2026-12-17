@@ -7,6 +7,11 @@ and a flat list doesn't: **hops**.
 
 .. code-block:: text
 
+    who:"Angela Merkel"             rows that name her, in any of their roles
+    who:Obama who:Merkel            AND — rows that name both; a comma is OR
+    what:meeting                    …and say they are that
+    where:Berlin when:2026          …there, then. A row that does not say is out
+    says:"nuclear power"            …in these words
     merkel                          free text on node names
     type:Person  -type:Location     node type (an occurrence's node_type too)
     kind:occurrence  kind:entity    something that happened vs something that persists
@@ -40,9 +45,10 @@ multiplication**, and multiplying cannot express one.
 **Three tiers, and only the first touches SQL.** That split is the whole
 design — it decides what can be pushed down and what fundamentally cannot:
 
-1. **Row scope** — ``predicate:``, ``confidence>0.8``, ``field:``. Evaluated
-   while reading rows, so filtered rows never enter the aggregation. Compiled
-   per projection by ``AnnotationGraphSource`` against its own lateral element,
+1. **Row scope** — ``who:``, ``what:``, ``where:``, ``when:``, ``predicate:``,
+   ``confidence>0.8``, ``field:``. Evaluated while reading rows, so filtered
+   rows never enter the aggregation. Compiled per projection by
+   ``AnnotationGraphSource`` against its own lateral element,
    which is why these are expressed *relative to the row* rather than as
    absolute JSONB paths: one query works across every projection.
 2. **Graph-shape predicates** — ``type:``, ``degree>``, ``weight>``, ``after:``,
@@ -65,10 +71,12 @@ import logging
 import math
 import re
 from dataclasses import dataclass, field
+from datetime import date, timedelta
+from itertools import zip_longest
 from typing import Any, Iterable, Literal
 
 from app.api.modules.content.query import _parse_comma_values, _strip_quotes, _tokenize
-from app.core.filters import scalar_of
+from app.core.filters import FieldCondition, FilterSet, scalar_of
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +84,9 @@ __all__ = [
     "GraphQuery",
     "RowCondition",
     "NearClause",
+    "Reads",
     "apply_to_graph",
+    "asked",
     "parse",
 ]
 
@@ -141,6 +151,26 @@ class TokenDoc:
 
 
 TOKENS: tuple[TokenDoc, ...] = (
+    TokenDoc("who:<name>", 1, "Rows that name someone or something, in any of their roles.",
+             semantics="Whole words, any case, accents optional — `who:Obama` "
+                       "is every Obama, `who:\"Barack Obama\"` is one. "
+                       "Separate `who:` tokens INTERSECT (rows naming both); "
+                       "commas inside one unite. Read off the fields the "
+                       "schema links, whatever it calls them.",
+             example='who:"Barack Obama" who:"Angela Merkel"', values="entity names"),
+    TokenDoc("what:<kind>", 1, "What a row says it is — its kind, its predicate or its section.",
+             semantics="A part of the word is enough: `what:meet` is `meeting` too.",
+             example="what:meeting,visit", values="kinds"),
+    TokenDoc("where:<place>", 1, "Rows that say they happened there.",
+             semantics="The row's own place, never its document's. A row that "
+                       "gives none is left out.",
+             example="where:Berlin", values="place names"),
+    TokenDoc("when:<date>", 1, "Rows dated to it — a year, a month, a day, or a range.",
+             semantics="The row's own date, and STRICT where `after:` and "
+                       "`before:` are not: a row that gives none is left out.",
+             example="when:2024..2026-03"),
+    TokenDoc("says:<text>", 1, "Rows with these words anywhere in them, the quote included.",
+             example='says:"nuclear power"'),
     TokenDoc("<text>", 2, "Free text — substring match on node names.",
              semantics="An unparseable token becomes this rather than an "
                        "error, so a half-typed query is harmless. The cost is "
@@ -361,6 +391,14 @@ class GraphQuery:
     predicates: list[str] = field(default_factory=list)
     excluded_predicates: list[str] = field(default_factory=list)
     fields: list[str] = field(default_factory=list)
+    who: list[list[str]] = field(default_factory=list)
+    """One group per ``who:`` token, as ``seeds``: names inside a group are
+    alternatives, and a row has to name one of every group."""
+    what: list[str] = field(default_factory=list)
+    where: list[str] = field(default_factory=list)
+    says: list[str] = field(default_factory=list)
+    when: tuple[str, str] | None = None
+    """``(after, until)`` in ISO text, see :func:`_window`."""
     row_conditions: list[RowCondition] = field(default_factory=list)
     doc_conditions: list[RowCondition] = field(default_factory=list)
     """``doc.<field><op><value>`` — one level **up** from the exploded row, on
@@ -382,6 +420,9 @@ class GraphQuery:
     shape_conditions: list[RowCondition] = field(default_factory=list)
     after: str | None = None
     before: str | None = None
+    known: list[list[str]] = field(default_factory=list)
+    """What each group of ``seeds`` is also known as — the run's merges, filled
+    in by whoever reads it (``reading.configure``). Matched whole."""
     seeds: list[list[str]] = field(default_factory=list)
     """One group per ``from:`` token. Comma inside a token is OR; separate
     tokens are **AND**, and the frontiers intersect.
@@ -444,6 +485,11 @@ class GraphQuery:
     # --- tier boundaries, so callers don't guess ---
 
     @property
+    def asks(self) -> bool:
+        """Whether it asks who, what, where, when or in what words."""
+        return bool(self.who or self.what or self.where or self.when or self.says)
+
+    @property
     def has_row_scope(self) -> bool:
         """Anything compilable into the read query.
 
@@ -453,10 +499,10 @@ class GraphQuery:
         the SQL to filter rows a later tier still needs.
         """
         return bool(
-            self.predicates or self.excluded_predicates
+            self.asks or self.predicates or self.excluded_predicates
             or self.row_conditions or self.doc_conditions
             or (self.alternatives
-                and all(a.row_conditions for a in self.alternatives))
+                and all(a.asks or a.row_conditions for a in self.alternatives))
         )
 
     @property
@@ -642,13 +688,56 @@ def parse(raw: str | None) -> GraphQuery:
 #: which is why `kind:payment` cannot filter an observation's `kind` column and
 #: `observations.kind:payment` is the spelling that can.
 RESERVED_PREFIXES: frozenset[str] = frozenset({
+    "who", "what", "where", "when", "says",
     "type", "predicate", "pred", "field", "role", "kind", "serves",
     "after", "before", "from", "hops", "near",
 })
 
 
+_DATE_RE = re.compile(r"^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$")
+
+
+def _before(day: str) -> str | None:
+    """The year, month or day before one written so."""
+    m = _DATE_RE.match(day)
+    if not m:
+        return None
+    year, month, dom = (int(g) if g else None for g in m.groups())
+    try:
+        if dom or month:
+            last = date(year, month, dom or 1) - timedelta(days=1)
+            return last.isoformat()[:10 if dom else 7]
+        return f"{year - 1:04d}"
+    except ValueError:
+        return None
+
+
+def _window(value: str) -> tuple[str, str] | None:
+    """``2026`` · ``2026-03`` · ``2024..2026-03`` · ``2024..`` · ``..2024`` as
+    ``(after, until)``, in ISO text: it sorts by time at any precision, and a
+    ``z`` sorts behind whatever a year, a month or a day begins — so 2026 is
+    what comes after ``2025z`` and up to ``2026z``."""
+    start, dots, end = (part.strip() for part in value.partition(".."))
+    end = end if dots else start
+    if not (start or end) or any(d and not _before(d) for d in (start, end)):
+        return None
+    return f"{_before(start)}z" if start else "", f"{end or '9999'}z"
+
+
 def _apply_prefix(q: GraphQuery, prefix: str, rest: str, negated: bool) -> bool:
     """Handle one ``prefix:value`` token. Returns False for unknown prefixes."""
+    if prefix in ("who", "what", "where", "when", "says"):
+        if negated:
+            return False
+        if prefix == "when":
+            q.when = _window(_strip_quotes(rest))
+            return q.when is not None
+        values = [v for v in _parse_comma_values(rest) if v.strip()]
+        if prefix == "who":
+            q.who.append(values)
+        else:
+            getattr(q, prefix).extend(values)
+        return bool(values)
     if prefix == "type":
         (q.excluded_types if negated else q.types).extend(_parse_comma_values(rest))
     elif prefix in ("predicate", "pred"):
@@ -1030,10 +1119,7 @@ def apply_to_graph(q: GraphQuery, nodes: list[Any], edges: list[Any]) -> tuple[l
             # …and so is everything that connects the answers to it.
             if q.keep_paths:
                 kept |= _connective(kept, t)
-                kept |= {
-                    occ for occ, members in t.occurrences.items()
-                    if len(members & kept) >= min(2, len(members))
-                }
+                kept |= t.joining(kept)
         # Rebuild from the full edge set, not from ``live_edges``. Those were
         # pruned to endpoints surviving the *identity* filter, so an edge to a
         # node the traversal just re-admitted was already gone — and the answer
@@ -1338,6 +1424,23 @@ class Traversal:
     parents: dict[str, str] = field(default_factory=dict)
     #: occurrence id -> its participants.
     occurrences: dict[str, set[str]] = field(default_factory=dict)
+    #: Asked from two sides or more: what is *between* them.
+    between: bool = False
+
+    def joining(self, actors: set[str]) -> set[str]:
+        """The occurrences that justify a connection among ``actors``.
+
+        Touching a single one is not enough: a second flight that E2 took
+        without E1 does not belong in "one hop from E1", and admitting it would
+        show a connection the traversal never made. A one-participant
+        occurrence (a statement, a filing) is the exception — it connects
+        nobody by construction, so it rides along with its author. From one
+        seed, that is; what connects nobody is not between two.
+        """
+        return {
+            occ for occ, members in self.occurrences.items()
+            if len(members & actors) >= (2 if self.between else min(2, len(members)))
+        }
 
 
 def _traverse(
@@ -1362,8 +1465,11 @@ def _traverse(
     Returns a :class:`Traversal` — the neighbourhood, the origins, and the BFS
     tree. The caller decides what of it to show.
     """
-    groups = [[_norm(s) for s in g if s.strip()] for g in q.seeds]
-    groups = [g for g in groups if g]
+    groups = [
+        ([_norm(s) for s in g if s.strip()], {_norm(s) for s in known})
+        for g, known in zip_longest(q.seeds, q.known, fillvalue=())
+    ]
+    groups = [g for g in groups if g[0]]
     if not groups:
         return Traversal()
 
@@ -1374,10 +1480,10 @@ def _traverse(
     origins: set[str] = set()
     parents: dict[str, str] = {}
     reached_per_group: list[set[str]] = []
-    for wants in groups:
+    for wants, known in groups:
         frontier = {
             n.id for n in actor_nodes
-            if any(w in _norm(getattr(n, "name", "")) for w in wants)
+            if (name := _norm(getattr(n, "name", ""))) in known or any(w in name for w in wants)
         }
         if not frontier:
             # An unsatisfiable seed means an empty answer.
@@ -1399,28 +1505,12 @@ def _traverse(
             frontier = nxt
         reached_per_group.append(reached)
 
-    actors = set.intersection(*reached_per_group)
-    if not actors:
-        return Traversal(origins=origins, parents=parents, occurrences=occ_members)
-
-    # The occurrences that *justify* the traversal — the ones joining two
-    # reached actors. Touching a single reached actor is not enough: a second
-    # flight that E2 took without E1 does not belong in "one hop from E1", and
-    # admitting it would show a connection the traversal never made.
-    #
-    # A one-participant occurrence (a statement, a filing) is the exception —
-    # it connects nobody by construction, so it rides along with its author.
-    joined = {
-        occ for occ, members in occ_members.items()
-        if len(members & actors) >= min(2, len(members))
-    }
-    return Traversal(
-        neighbourhood=actors | joined,
-        actors=actors,
-        origins=origins,
-        parents=parents,
-        occurrences=occ_members,
-    )
+    t = Traversal(origins=origins, parents=parents, occurrences=occ_members,
+                  between=len(groups) > 1)
+    t.actors = set.intersection(*reached_per_group)
+    if t.actors:
+        t.neighbourhood = t.actors | t.joining(t.actors)
+    return t
 
 
 def _connective(kept: set[str], t: Traversal) -> set[str]:
@@ -1456,6 +1546,68 @@ def _connective(kept: set[str], t: Traversal) -> set[str]:
 # ─── Tier 1: row-scope compilation ──────────────────────────────────────────
 
 
+@dataclass(frozen=True, slots=True)
+class Reads:
+    """Which of a section's fields say who, what, where and when — as the
+    schema binds them, so a question asks the same of any schema. What a
+    section has no field for, its rows do not say, and do not answer. Paths
+    are a filter's (``document.events[*].at``)."""
+
+    words: tuple[str, ...] = ()
+    """What every row of the section is, by its own name."""
+    who: tuple[str, ...] = ()
+    what: tuple[str, ...] = ()
+    where: tuple[str, ...] = ()
+    when: tuple[str, ...] = ()
+    """Start, then end where there is one."""
+
+
+def _loosely(word: str) -> str:
+    """``social gathering`` and ``social_gathering`` as one: ``_`` is any one
+    character where ``contains`` looks."""
+    return re.sub(r"[\s_-]+", "_", word.strip())
+
+
+def asked(q: GraphQuery, reads: Reads) -> list[FilterSet] | None:
+    """Who, what, where and when, as conditions on a section's rows — or
+    ``None`` where the section has no field that could answer."""
+
+    def any_of(paths: Iterable[str], operator: str, values: Iterable[Any]) -> FilterSet:
+        return FilterSet(logic="or", conditions=[
+            FieldCondition(path=path, operator=operator, value=value)
+            for path in paths for value in values
+        ])
+
+    out = [any_of(reads.who, "names", [names]) for names in q.who]
+    if q.where:
+        out.append(any_of(reads.where, "names", [q.where]))
+    if q.what and not any(w.lower() in word.lower() for w in q.what for word in reads.words):
+        out.append(any_of(reads.what, "contains", map(_loosely, q.what)))
+    if q.when:
+        after, until = q.when
+        # It starts by then, and ends — or, with no end given, starts — since.
+        out.append(any_of(reads.when[:1], "le", [until]))
+        out.append(any_of(reads.when, "gt", [after]))
+    return out if all(fs.conditions for fs in out) else None
+
+
+def mentions(q: GraphQuery, words: Iterable[str] = ()) -> list[FilterSet]:
+    """What a document has to say somewhere for one of its rows to answer —
+    asked of its text first, so the many that never do are not opened.
+    *words* are what the sections call their rows themselves."""
+    said = [("names", [names]) for names in q.who]
+    if q.where:
+        said.append(("names", [q.where]))
+    if q.says:
+        said.append(("contains", q.says))
+    if q.what and not any(w.lower() in word.lower() for w in q.what for word in words):
+        said.append(("contains", [_loosely(w) for w in q.what]))
+    return [
+        FilterSet(logic="or", conditions=[FieldCondition(path="$", operator=op, value=v) for v in values])
+        for op, values in said
+    ]
+
+
 def row_predicate_sql(
     q: GraphQuery,
     predicate_expr: str,
@@ -1463,6 +1615,7 @@ def row_predicate_sql(
     doc_accessor: Any = None,
     section: str | None = None,
     sections: "frozenset[str] | set[str] | None" = None,
+    ask: Any = None,
 ) -> tuple[list[str], dict[str, Any]]:
     """SQL fragments for the row-scope tier, evaluated on the lateral ``elem``.
 
@@ -1481,6 +1634,10 @@ def row_predicate_sql(
     states a magnitude and is silent about the ones that do not. See
     ``_row_accessor``, and ``MVP.md`` "Addressing".
 
+    *ask* is ``(query, param_prefix) -> (clauses, params)`` for who, what,
+    where and when (:func:`asked`), supplied by the caller because only it
+    knows which of its section's fields say so.
+
     Values are bound, never inlined. Numeric-looking comparands cast to float
     via the same regex gate ``AnnotationQuery`` uses, so one dirty cell can't
     fault the whole scan.
@@ -1489,6 +1646,13 @@ def row_predicate_sql(
     params: dict[str, Any] = {}
     sections = sections or frozenset()
 
+    if q.asks and ask is not None:
+        own, bound = ask(q, param_prefix)
+        clauses.extend(own)
+        params.update(bound)
+    if q.says:
+        params[f"{param_prefix}_says"] = [f"%{w}%" for w in q.says]
+        clauses.append(f"CAST(elem AS text) ILIKE ANY(:{param_prefix}_says)")
     if q.predicates:
         params[f"{param_prefix}_pred"] = [p.strip().lower() for p in q.predicates]
         clauses.append(f"LOWER(TRIM({predicate_expr})) = ANY(:{param_prefix}_pred)")
@@ -1519,12 +1683,12 @@ def row_predicate_sql(
     if q.alternatives:
         branches: list[str] = []
         for j, alt in enumerate(q.alternatives):
-            if not alt.row_conditions:
+            if not (alt.asks or alt.row_conditions):
                 branches = []
                 break
             sub_clauses, sub_params = row_predicate_sql(
                 alt, predicate_expr, f"{param_prefix}_a{j}", doc_accessor,
-                section, sections,
+                section, sections, ask,
             )
             if sub_clauses:
                 params.update(sub_params)

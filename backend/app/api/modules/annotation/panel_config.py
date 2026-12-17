@@ -958,6 +958,32 @@ def derive_doc_anchors(smap: Any, spatial: Any = ()) -> dict[str, str | None]:
     }
 
 
+def _when_and_where(p: Projection, plan: Any) -> dict[str, Any]:
+    """Time and place off the schema's own fields (:mod:`.bindings`), where the
+    projection names none — or one its section does not have. A contract that
+    renames a field keeps its old ``x-graph``, and every row of it would
+    otherwise read as undated."""
+    if plan is None:
+        return {}
+
+    def there(path: str | None) -> bool:
+        return bool(path) and path.removesuffix(".name") in plan.fields
+
+    out: dict[str, Any] = {}
+    time, place = p.time, p.place_binding
+    if plan.time.path and not (time and there(time.start or time.at)):
+        at = plan.relative(plan.time.path)
+        end = time.end if time and there(time.end) else None
+        out["time"] = TimeBinding(start=at, end=end) if end else TimeBinding(at=at)
+    if plan.place.path and not (place and there(place.at or place.start)):
+        at = plan.relative(plan.place.path)
+        if plan.fields.get(at) in ("entity", "string", "enum_string"):
+            out["place"] = PlaceBinding(
+                at=f"{at}.name" if plan.fields[at] == "entity" else at,
+                kind=place.kind if place else None)
+    return out
+
+
 def resolve_projections(
     cfg: "GraphConfig",
     *,
@@ -976,24 +1002,12 @@ def resolve_projections(
     it here rather than in the engine means the picker and the companion can
     show the same resolved roles the query will use.
     """
-    projections = list(cfg.projections)
+    from app.api.modules.annotation.bindings import plan_schema
+
+    # A schema written in the pattern graphs itself. Only when nothing is
+    # derivable do we fall back to the single legacy array.
+    projections = list(cfg.projections) or derive_projections(smap)
     if not projections:
-        # A schema written in the pattern graphs itself. Only when nothing is
-        # derivable do we fall back to the single legacy array.
-        derived = derive_projections(smap)
-        if derived:
-            out: list[Projection] = []
-            for p in derived:
-                # Roles FIRST — `_infer_about` reads them, and a roster is only
-                # recognisable as one once its single empty-path role exists.
-                roles = list(p.nodes) or _infer_node_roles(
-                    smap, p.path if p.path.endswith("[*]") else f"{p.path}[*]")
-                about = _infer_about(p, roles)
-                out.append(p.model_copy(update={
-                    "nodes": roles, "about": about,
-                    "role": _infer_role(p, about),
-                }))
-            return out
         group_path = None
         groups = getattr(formula, "group", None) if formula is not None else None
         if groups:
@@ -1020,12 +1034,13 @@ def resolve_projections(
             about="between",
         )]
 
+    plans = {s.path: s for s in plan_schema(0, "", smap).sections} if smap is not None else {}
     out: list[Projection] = []
     for p in projections:
-        roles = list(p.nodes)
-        if not roles:
-            container = p.path if p.path.endswith("[*]") else f"{p.path}[*]"
-            roles = _infer_node_roles(smap, container)
+        section = p.path if p.path.endswith("[*]") else f"{p.path}[*]"
+        # Roles FIRST — `_infer_about` reads them, and a roster is only
+        # recognisable as one once its single empty-path role exists.
+        roles = list(p.nodes) or _infer_node_roles(smap, section)
         # ``about`` is resolved here, next to the roles it depends on, so the
         # picker and the engine read the same answer — and so an author who
         # wants a different one overrides a value they can see.
@@ -1036,6 +1051,8 @@ def resolve_projections(
             # Resolved here, next to `about`, because it is derived FROM it —
             # and so the picker and the engine cannot read different answers.
             "role": _infer_role(p, about),
+            # Last: a date found in the schema says when a row is, not what it is.
+            **_when_and_where(p, plans.get(section)),
         }))
     return out
 

@@ -9,6 +9,15 @@
  *  SYNTAX
  * ═══════════════════════════════════════════════════════════
  *
+ *  A question, asked of the rows — who, what, where, when, whatever the
+ *  schema calls them:
+ *    who:"Barack Obama"              rows that name them, in any role
+ *    who:Obama who:Merkel            …that name both (comma = either)
+ *    what:meeting,visit              what kind of row
+ *    where:Berlin                    the row's own place
+ *    when:2026  when:2024..2026-03   the row's own date; undated rows are out
+ *    says:"nuclear power"            words anywhere in the row
+ *
  *  Free text (substring match on node names):
  *    merkel                          any node whose name contains it
  *    "Deutsche Bank"                 phrase with spaces
@@ -83,6 +92,8 @@ export type GraphPillType =
   /** A binding — `VECTOR:`, `PANEL:`, `WEIGHT:`. Says what the surviving set
    *  DOES, never what is in it. */
   | 'channel'
+  /** A question of the rows — who, what, where, when, says. */
+  | 'ask'
   | 'text'
   | 'type'
   | 'role'
@@ -137,6 +148,20 @@ export interface GqlToken {
 }
 
 export const GQL_TOKENS: readonly GqlToken[] = [
+  { token: 'who:<name>', tier: 1, hint: 'Rows that name someone or something, in any of their roles.',
+    semantics: 'Whole words, any case, accents optional — `who:Obama` is every Obama, `who:"Barack Obama"` is one. Separate `who:` tokens INTERSECT (rows naming both); commas inside one unite. Read off the fields the schema links, whatever it calls them.',
+    example: 'who:"Barack Obama" who:"Angela Merkel"', values: 'entity names' },
+  { token: 'what:<kind>', tier: 1, hint: 'What a row says it is — its kind, its predicate or its section.',
+    semantics: 'A part of the word is enough: `what:meet` is `meeting` too.',
+    example: 'what:meeting,visit', values: 'kinds' },
+  { token: 'where:<place>', tier: 1, hint: 'Rows that say they happened there.',
+    semantics: 'The row\'s own place, never its document\'s. A row that gives none is left out.',
+    example: 'where:Berlin', values: 'place names' },
+  { token: 'when:<date>', tier: 1, hint: 'Rows dated to it — a year, a month, a day, or a range.',
+    semantics: 'The row\'s own date, and STRICT where `after:` and `before:` are not: a row that gives none is left out.',
+    example: 'when:2024..2026-03' },
+  { token: 'says:<text>', tier: 1, hint: 'Rows with these words anywhere in them, the quote included.',
+    example: 'says:"nuclear power"' },
   { token: '<text>', tier: 2, hint: 'Free text — substring match on node names.',
     semantics: 'An unparseable token becomes this rather than an error, so a half-typed query is harmless. The cost is that a typo\'d prefix silently becomes a name search.',
     example: 'merkel' },
@@ -258,6 +283,11 @@ function stripQuotes(s: string): string {
 }
 
 const PREFIX_PILL: Record<string, { type: GraphPillType; label: string; tier: 1 | 2 | 3 }> = {
+  who: { type: 'ask', label: 'Who', tier: 1 },
+  what: { type: 'ask', label: 'What', tier: 1 },
+  where: { type: 'ask', label: 'Where', tier: 1 },
+  when: { type: 'ask', label: 'When', tier: 1 },
+  says: { type: 'ask', label: 'Says', tier: 1 },
   type: { type: 'type', label: 'Type', tier: 2 },
   kind: { type: 'kind', label: 'Kind', tier: 2 },
   serves: { type: 'serves', label: 'Serves', tier: 2 },
