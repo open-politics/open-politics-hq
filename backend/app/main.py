@@ -5,9 +5,10 @@ from starlette.middleware.cors import CORSMiddleware
 import json
 from contextlib import asynccontextmanager
 
-# SSE keepalive: 3s pings to survive nginx proxy_read_timeout=5s (default is 15s)
-import fastapi.sse
-fastapi.sse._PING_INTERVAL = 3.0
+# SSE keepalive: 3s pings to survive nginx proxy_read_timeout=5s (default is 15s).
+# Set where it is read: routing has a copy of its own, not fastapi.sse's.
+import fastapi.routing
+fastapi.routing._PING_INTERVAL = 3.0
 
 # Import celery app early to initialize Redis connection for task queueing.
 # load_task_modules() populates THIS process's @task registry + event-bus

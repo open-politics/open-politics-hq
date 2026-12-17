@@ -211,7 +211,7 @@ async def web_create_assets_from_results(
 # One operation, two shapes — split into sibling paths so the SSE side uses
 # FastAPI's native pipeline (``response_class=EventSourceResponse`` + async
 # generator). The stream variant attaches 3 s keepalive pings via
-# ``fastapi.sse._PING_INTERVAL`` (set in ``main.py``).
+# ``fastapi.routing._PING_INTERVAL`` (set in ``main.py``).
 
 
 @router.post("/infospaces/{infospace_id}/assets", response_model=AssetSearch)
