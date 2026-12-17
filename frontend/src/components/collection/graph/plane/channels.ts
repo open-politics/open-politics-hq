@@ -57,15 +57,15 @@ export const GROUP_HUES = [
   '#b07aa1', '#ff9da7', '#9c755f', '#86bcb6', '#d37295', '#a0cbe8',
 ];
 
-/** Colour by group: each node in its top-level group's hue, by rank; nodes in
- *  no group in the tissue tone. Ranks past the palette cycle — beyond twelve,
+/** Colour by group: each node in its top-level group's hue; nodes in no group
+ *  (-1) in the tissue tone. Past the twelve largest hues repeat — beyond that,
  *  colour stops telling groups apart and the labels do the work. */
-export function groupColors(net: Network, rankOf: (i: number) => number, palette: Palette): Float32Array {
+export function groupColors(net: Network, hueOf: (i: number) => number, palette: Palette): Float32Array {
   const out = new Float32Array(net.size * 4);
   const hues = GROUP_HUES.map((h) => hexToRgba(h));
   for (let i = 0; i < net.size; i++) {
-    const r = rankOf(i);
-    out.set(r >= 0 ? hues[r % hues.length] : palette.occurrence, i * 4);
+    const h = hueOf(i);
+    out.set(h >= 0 ? hues[h] : palette.occurrence, i * 4);
   }
   return out;
 }

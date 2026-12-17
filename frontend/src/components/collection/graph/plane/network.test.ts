@@ -1,7 +1,7 @@
 /// <reference types="bun-types" />
 import { describe, expect, test } from 'bun:test';
 import {
-  annotationsOf, assetCount, decodeNetwork, degree, findNodes, linksOf, neighbours, placesOf,
+  annotationsOf, assetCount, decodeNetwork, degree, Growing, findNodes, linksOf, neighbours, placesOf,
   publishedAt, typeCounts,
   type NetworkWire,
 } from './network';
@@ -15,7 +15,9 @@ import {
  *   (Meeting is an occurrence)            Rome: no links, geocoded
  */
 const wire: NetworkWire = {
+  first: true,
   nodes: {
+    again: [],
     id: ['ann', 'bob', 'meet', 'acme', 'rome'],
     name: ['Ann', 'Bob', 'Meeting in Rome', 'Acme', 'Rome'],
     type: [0, 0, 1, 2, 3],
@@ -37,6 +39,7 @@ const wire: NetworkWire = {
     },
   },
   edges: {
+    again: [],
     source: [0, 1, 0],
     target: [2, 2, 3],
     kind: [0, 0, 1],
@@ -53,7 +56,7 @@ const wire: NetworkWire = {
   },
   assets: { annotation: [10, 11, 12], asset: [100, 101, 101], time: [1_700_000_000, 1_600_000_000, 1_600_000_000] },
   dropped_edges: 0,
-  meta: { ms: 12, capped: false },
+  meta: { read: 3, ms: 12, capped: false },
 };
 
 const net = decodeNetwork(wire);
@@ -97,6 +100,74 @@ describe('decodeNetwork', () => {
     expect([...typeCounts(net)]).toEqual([2, 1, 1, 1]);
     expect(findNodes(net, 'rom')).toEqual([4, 2]);   // entity first, prefix first
     expect(findNodes(net, '  ')).toEqual([]);
+  });
+});
+
+describe('Growing', () => {
+  /** Ann's first document; then one that names her again, with Acme in it. */
+  const first: NetworkWire = {
+    first: true,
+    nodes: {
+      again: [], id: ['ann', 'rome'], name: ['Ann', 'Rome'], type: [0, 1], kind: [0, 0], frequency: [2, 1],
+      size: [1, 2], t0: ['2026-02-01', null], t1: [null, null],
+      ann: { offsets: [0, 1, 2], ids: [12, 12] },
+      places: { offsets: [0, 1, 2], coord: [0, 0], rung: [0, 1], from: [null, null], to: [null, null], end: [0, 0] },
+    },
+    edges: { again: [], source: [0], target: [1], kind: [0], predicate: [0], weight: [1] },
+    vocab: { type: ['Person', 'Location'], edge_kind: ['relation'], predicate: ['was in'], node_kind: ['entity', 'occurrence'], rung: ['doc', 'canon'], coord: [[41.9, 12.5, 'Rome']] },
+    assets: { annotation: [12], asset: [102], time: [1_700_000_000] },
+    dropped_edges: 0,
+    meta: { read: 1, ms: 5, capped: false },
+  };
+  const next: NetworkWire = {
+    first: false,
+    nodes: {
+      again: [0], id: ['ann', 'acme'], name: ['Ann', 'Acme'], type: [0, 2], kind: [0, 0], frequency: [5, 1],
+      size: [null, null], t0: ['2026-01-01', null], t1: [null, null],
+      ann: { offsets: [0, 1, 2], ids: [11, 11] },
+      places: { offsets: [0, 2, 2], coord: [0, 1], rung: [0, 0], from: [null, null], to: [null, null], end: [0, 0] },
+    },
+    edges: { again: [0], source: [0, 0], target: [1, 2], kind: [0, 0], predicate: [0, 1], weight: [2, 1] },
+    vocab: { type: ['Organization'], edge_kind: [], predicate: ['works for'], node_kind: ['entity', 'occurrence'], rung: [], coord: [[48.86, 2.35, 'Paris']] },
+    assets: { annotation: [11], asset: [101], time: [null] },
+    dropped_edges: 0,
+    meta: { read: 2, ms: 9, capped: false },
+  };
+
+  test('a row sent again takes its place; new ones follow', () => {
+    const growing = new Growing();
+    expect(growing.size).toBe(0);
+    growing.add(first);
+    const before = growing.network();
+    growing.add(next);
+    const after = growing.network();
+    expect([before.size, growing.size]).toEqual([2, 3]);
+
+    expect(after.id).toEqual(['ann', 'rome', 'acme']);
+    expect([...after.frequency]).toEqual([5, 1, 1]);
+    expect(after.t0[0]).toBe('2026-01-01');
+    expect([...after.weight]).toEqual([2, 1]);
+    expect(after.types[after.type[2]]).toBe('Organization');
+    expect(after.predicates[after.predicate[1]]).toBe('works for');
+    expect(after.read).toBe(2);
+    // Annotations add to the ones a node has; its places are as last sent.
+    expect(annotationsOf(after, [0]).sort()).toEqual([11, 12]);
+    expect(annotationsOf(after, [1])).toEqual([12]);
+    expect(placesOf(after, 0).map((p) => p.place)).toEqual(['Rome', 'Paris']);
+    expect(placesOf(after, 1).map((p) => p.source)).toEqual(['canon']);
+    expect(assetCount(after, 0)).toBe(2);
+    // What was drawn before is still what it was.
+    expect(before.size).toBe(2);
+    expect([...before.frequency]).toEqual([2, 1]);
+    expect(before.id).toEqual(['ann', 'rome']);
+    expect(before.types).toEqual(['Person', 'Location']);
+  });
+
+  test('a first part starts over', () => {
+    const growing = new Growing();
+    for (const part of [first, next, first]) growing.add(part);
+    expect(growing.read).toBe(1);
+    expect(growing.network()).toEqual(decodeNetwork(first));
   });
 });
 
@@ -150,7 +221,7 @@ describe('channels', () => {
 });
 
 // ─── Groups, collapse, arrangements ─────────────────────────────────────────
-import { canonicalKey, groupPath, groupsAt, louvain, topLevel, topRanks } from './communities';
+import { canonicalKey, groupPath, groupsAt, louvain, topHues, topLevel, topRanks } from './communities';
 import { collapse, expandedKeys, expansionOf, groupId, headsOf, identity, inheritFrom, membersOf } from './collapse';
 import { byGroups, byPlace, byTime, cellOf, fromSpace, parseTime, robustExtent, toSpace } from './arrange';
 
@@ -164,6 +235,7 @@ function twoCliques() {
   return decodeNetwork({
     ...wire,
     nodes: {
+      again: [],
       id: ids, name: ids.map((x) => x.toUpperCase()), type: new Array(n).fill(0), kind: new Array(n).fill(0),
       frequency: ids.map((_, i) => 10 - i), size: new Array(n).fill(null),
       t0: ['2026-01-02', '2026-01-03', '2026-02-01', null, '2026-03-01', '2026-03-02', '1580', '2026-03-03', '2026-03-04'],
@@ -171,7 +243,7 @@ function twoCliques() {
       ann: { offsets: [...Array(n + 1).keys()], ids: ids.map((_, i) => 100 + i) },
       places: { offsets: [0, 1, 1, 1, 1, 2, 2, 2, 2, 2], coord: [0, 1], rung: [0, 2], from: [null, null], to: [null, null], end: [0, 0] },
     },
-    edges: { source: s, target: t, kind: s.map(() => 0), predicate: s.map(() => 0), weight: s.map(() => 1) },
+    edges: { again: [], source: s, target: t, kind: s.map(() => 0), predicate: s.map(() => 0), weight: s.map(() => 1) },
     assets: { annotation: [], asset: [], time: [] },
   });
 }
@@ -240,6 +312,36 @@ describe('collapse', () => {
     const again = louvain(g);                            // a fresh partition
     expect([...expandedKeys(g, again, [e])]).toEqual([groupPath(again, 0, 3)[0]]);
     expect([...expandedKeys(g, again, [{ head: 'gone', depth: 0 }])]).toEqual([]);
+  });
+
+  test('a group that goes on keeps its name and its hue, whatever it grows to', () => {
+    // As it grows, b outnumbers a, and b1 is named more often than b0.
+    const bigger = decodeNetwork(((): NetworkWire => {
+      const ids = ['b4', 'b5', ...g.id], at = (id: string) => ids.indexOf(id);
+      const links = [...g.source].map((s, j) => [g.id[s], g.id[g.target[j]]])
+        .concat([['b4', 'b0'], ['b4', 'b1'], ['b4', 'b2'], ['b5', 'b0'], ['b5', 'b1'], ['b5', 'b4']]);
+      const n = ids.length;
+      return {
+        ...wire,
+        nodes: {
+          again: [], id: ids, name: ids, type: ids.map(() => 0), kind: ids.map(() => 0),
+          frequency: ids.map((id) => (id === 'b1' ? 99 : 1)), size: ids.map(() => null), t0: ids.map(() => null), t1: ids.map(() => null),
+          ann: { offsets: new Array(n + 1).fill(0), ids: [] },
+          places: { offsets: new Array(n + 1).fill(0), coord: [], rung: [], from: [], to: [], end: [] },
+        },
+        edges: { again: [], source: links.map(([s]) => at(s)), target: links.map(([, t]) => at(t)), kind: links.map(() => 0), predicate: links.map(() => 0), weight: links.map(() => 1) },
+        assets: { annotation: [], asset: [], time: [] },
+      };
+    })());
+    const named = (net: typeof g, p: typeof c) => groupsAt(net, p, topLevel(p), 3).map((x) => [net.id[x.head], x.size, p.hues[x.community]]);
+    expect(named(g, c)).toEqual([['a0', 4, 0], ['b0', 4, 1]]);
+    expect(named(bigger, louvain(bigger))).toEqual([['b1', 6, 0], ['a0', 4, 1]]);
+    const grown = louvain(bigger, { net: g, communities: c });
+    expect(named(bigger, grown)).toEqual([['b0', 6, 1], ['a0', 4, 0]]);
+    // The partition is the graph's own; only what its groups go by is kept.
+    expect(grown.levels).toEqual(louvain(bigger).levels);
+    expect(collapse(bigger, grown, new Set()).net.index.has(groupId('b0'))).toBe(true);
+    expect([...topHues(bigger, grown, 3)]).toEqual([1, 1, 0, 0, 0, 0, 1, 1, 1, 1, -1]);
   });
 
   test('identity is the network itself', () => {

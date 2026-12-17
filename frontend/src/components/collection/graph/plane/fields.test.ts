@@ -7,7 +7,9 @@ import { describeTerm, evaluateSets, explainNode, reachRange, type NodeSet, type
 /** Five nodes and the annotations each came from:
  *  ann [10, 11] · bob [11] · meet [12] · acme [] · rome [10, 12]. */
 const wire: NetworkWire = {
+  first: true,
   nodes: {
+    again: [],
     id: ['ann', 'bob', 'meet', 'acme', 'rome'],
     name: ['Ann', 'Bob', 'Meeting', 'Acme', 'Rome'],
     type: [0, 0, 0, 0, 0],
@@ -19,11 +21,11 @@ const wire: NetworkWire = {
     ann: { offsets: [0, 2, 3, 4, 4, 6], ids: [10, 11, 11, 12, 10, 12] },
     places: { offsets: [0, 0, 0, 0, 0, 0], coord: [], rung: [], from: [], to: [], end: [] },
   },
-  edges: { source: [], target: [], kind: [], predicate: [], weight: [] },
+  edges: { again: [], source: [], target: [], kind: [], predicate: [], weight: [] },
   vocab: { type: ['Thing'], edge_kind: [], predicate: [], node_kind: ['entity'], rung: [], coord: [] },
   assets: { annotation: [10, 11, 12], asset: [1, 2, 3], time: [null, null, null] },
   dropped_edges: 0,
-  meta: { ms: 0, capped: false },
+  meta: { read: 1, ms: 0, capped: false },
 };
 const net = decodeNetwork(wire);
 const f = (...v: number[]) => Float32Array.from(v);

@@ -189,6 +189,31 @@ export const CosmosPlane = forwardRef<PlaneHandle, CosmosPlaneProps>(function Co
     handlers.current.onRunning?.(r);
   };
 
+  // ── Whose camera it is ────────────────────────────────────────────────────
+  // While a network grows the camera keeps all of it in view. The reader's
+  // first move takes it over, and it is left alone while they look at
+  // something — until they ask for the whole again, or the picture is new.
+  const taken = useRef(false);
+  const looking = useRef(false);
+  looking.current = focused != null || !!highlight;
+  /** How many nodes it framed last; 0 = what is drawn now it never did. */
+  const framed = useRef(0);
+  const framing = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const keepInView = () => {
+    if (networkRef.current.size <= 1.25 * framed.current) return;
+    // A moment later, when what came has found its first shape.
+    framing.current ??= setTimeout(() => {
+      framing.current = undefined;
+      if (taken.current || (looking.current && framed.current)) return;
+      framed.current = networkRef.current.size;
+      graphRef.current?.fitView(700, 0.12);
+    }, 900);
+  };
+  /** The reader holds the layout still: what arrives is placed, not stirred in. */
+  const still = useRef(false);
+  /** How hot the layout runs now. */
+  const warmth = useRef(0);
+
   const networkRef = useRef(network);
   /** Where every node of the current network is — absent ones where they were
    *  when they left, so hiding a type never costs its nodes their place. */
@@ -230,12 +255,12 @@ export const CosmosPlane = forwardRef<PlaneHandle, CosmosPlaneProps>(function Co
       onPointMouseOver: (i) => handlers.current.onHover?.(i),
       onPointMouseOut: () => handlers.current.onHover?.(null),
       onSimulationStart: () => setRunning(true),
-      onSimulationEnd: () => { setRunning(false); moved(); },
+      onSimulationEnd: () => { warmth.current = 0; setRunning(false); moved(); },
       onSimulationPause: () => setRunning(false),
       onSimulationUnpause: () => setRunning(true),
-      onSimulationTick: moved,
-      onZoom: moved,
-      onDrag: moved,
+      onSimulationTick: (alpha) => { warmth.current = alpha; moved(); },
+      onZoom: (_e, byHand) => { if (byHand) taken.current = true; moved(); },
+      onDrag: () => { taken.current = true; moved(); },
       onTransition: moved,
       onTransitionEnd: () => {
         // A position transition pauses the layout; pick it up where the
@@ -250,6 +275,8 @@ export const CosmosPlane = forwardRef<PlaneHandle, CosmosPlaneProps>(function Co
       // Before the network effect's own cleanup, which runs after this one on
       // unmount and would find the instance gone.
       retire();
+      clearTimeout(framing.current);
+      framing.current = undefined;
       graphRef.current = null;
       graph.destroy();
     };
@@ -296,12 +323,16 @@ export const CosmosPlane = forwardRef<PlaneHandle, CosmosPlaneProps>(function Co
       graph.setPointPositions(applyVisibility(stash.current, visibleNow.current), true);
       afterTransition.current = arr.heat;
       graph.render(undefined, 900);
-      if (frame.length) graph.fitViewByPointPositions(frame, 900, 0.08);
+      if (frame.length) {
+        taken.current = false;
+        framed.current = n;
+        graph.fitViewByPointPositions(frame, 900, 0.08);
+      }
       return;
     }
     appliedKey.current = key;
     graph.render();
-    graph.start(heat);
+    if (!still.current) graph.start(heat);
   };
   const spreadNow = useRef(spread);
   spreadNow.current = spread;
@@ -328,11 +359,14 @@ export const CosmosPlane = forwardRef<PlaneHandle, CosmosPlaneProps>(function Co
         if (Number.isFinite(x) && Number.isFinite(y)) { seed[2 * i] = x; seed[2 * i + 1] = y; }
       }
     }
-    // The more of the layout is already known, the cooler it starts.
+    // The more of the layout is already known, the cooler it starts — but one
+    // still finding its shape goes on finding it.
     let known = 0;
     if (previous) for (const id of network.id) if (previous.has(id)) known++;
     const share = network.size ? known / network.size : 0;
-    const heat = share > 0.8 ? 0.08 : share > 0.3 ? 0.35 : 1;
+    const anew = share <= 0.3;
+    const heat = Math.max(share > 0.8 ? 0.08 : anew ? 1 : 0.35, warmth.current);
+    if (anew) { taken.current = false; framed.current = 0; }
     const links = new Float32Array(network.links * 2);
     for (let j = 0; j < network.links; j++) {
       links[2 * j] = network.source[j];
@@ -345,17 +379,10 @@ export const CosmosPlane = forwardRef<PlaneHandle, CosmosPlaneProps>(function Co
     appliedBuffers.current = buffers;
     appliedVisible.current = visible;
     graph.render(undefined, 0);
-    const changesView = (arrangement?.key ?? null) !== appliedKey.current;
     arrange(graph, arrangement, heat, stash.current);
-    let fit: ReturnType<typeof setTimeout> | undefined;
-    if (heat >= 0.5 && !(changesView && arrangement?.targets)) {
-      fit = setTimeout(() => graph.fitView(700, 0.12), 900);
-    }
+    keepInView();
     moved();
-    return () => {
-      if (fit) clearTimeout(fit);
-      retire();
-    };
+    return retire;
     // Buffers and visibility follow in their own effects; this one runs only
     // when the graph itself is new.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -390,6 +417,7 @@ export const CosmosPlane = forwardRef<PlaneHandle, CosmosPlaneProps>(function Co
   useEffect(() => {
     const graph = graphRef.current;
     if (!graph || !stash.current || appliedArrangement.current === arrangement) return;
+    still.current = false;
     arrange(graph, arrangement, arrangement?.heat ?? 0.3);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [arrangement]);
@@ -439,14 +467,25 @@ export const CosmosPlane = forwardRef<PlaneHandle, CosmosPlaneProps>(function Co
 
   useImperativeHandle(ref, () => ({
     view,
-    fit: (d = 500) => graphRef.current?.fitView(d, 0.12),
-    focus: (i, d = 600) => graphRef.current?.zoomToPointByIndex(i, d, 4, false),
+    fit: (d = 500) => {
+      taken.current = false;
+      framed.current = networkRef.current.size;
+      graphRef.current?.fitView(d, 0.12);
+    },
+    focus: (i, d = 600) => {
+      taken.current = true;
+      graphRef.current?.zoomToPointByIndex(i, d, 4, false);
+    },
     frame: (indices, d = 600) => {
-      if (indices.length) graphRef.current?.fitViewByPointIndices(indices, d, 0.25);
+      if (!indices.length) return;
+      taken.current = true;
+      graphRef.current?.fitViewByPointIndices(indices, d, 0.25);
     },
     zoomBy: (f, d = 250) => {
       const g = graphRef.current;
-      if (g) g.setZoomLevel(g.getZoomLevel() * f, d);
+      if (!g) return;
+      taken.current = true;
+      g.setZoomLevel(g.getZoomLevel() * f, d);
     },
     positions: () => graphRef.current?.getPointPositions() ?? [],
     stackAt: (clientX, clientY) => {
@@ -466,9 +505,9 @@ export const CosmosPlane = forwardRef<PlaneHandle, CosmosPlaneProps>(function Co
         return [sx, sy, g.spaceToScreenRadius(g.getPointRadiusByIndex(i) ?? 2)];
       }, (i) => -view.network.frequency[i], 1.5);
     },
-    reheat: (alpha = 0.6) => graphRef.current?.start(alpha),
-    pause: () => graphRef.current?.pause(),
-    resume: () => graphRef.current?.unpause(),
+    reheat: (alpha = 0.6) => { still.current = false; graphRef.current?.start(alpha); },
+    pause: () => { still.current = true; graphRef.current?.pause(); },
+    resume: () => { still.current = false; graphRef.current?.unpause(); },
     get running() { return running.current; },
   }), [view]);
 

@@ -50,9 +50,13 @@ export function PlaneLabels({
   const props = useRef({ pinned, emphasis, max });
   props.current = { pinned, emphasis, max };
 
+  const drawn = useRef(plane.network);
   useEffect(() => {
-    sampledAt.current = 0; // the pinned set changed: decide again now
-    paint();
+    sampledAt.current = 0; // the pinned set, or the network, changed: decide again now
+    // A new network reaches the plane after its layers: the names stay as they
+    // are until its first frame, rather than name what is not there yet.
+    if (drawn.current === plane.network) paint();
+    drawn.current = plane.network;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [plane, pinned, emphasis, max]);
 

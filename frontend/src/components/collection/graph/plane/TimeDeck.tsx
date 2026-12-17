@@ -258,7 +258,10 @@ export function TimeDeck(props: TimeDeckProps) {
     listeners: new Set<() => void>(),
     front: props.present[0],
     width: props.present[1] - props.present[0],
-    framed: false,
+    /** How many nodes it was framed with; 0 = not yet. */
+    framed: 0,
+    /** The reader moved the camera: theirs, until they ask for the whole. */
+    taken: false,
     queued: false,
     wheel: 0,
     size: [1, 1] as [number, number],
@@ -345,11 +348,13 @@ export function TimeDeck(props: TimeDeckProps) {
     const u = 2 ** s.zoom;
     s.target = [(x0 + x1) / 2 - (ins.left - ins.right) / 2 / u, (y0 + y1) / 2 + (ins.top - ins.bottom) / 2 / u];
     s.depth = depthOf();
-    s.framed = true;
+    s.framed = netRef.current.size;
+    s.taken = false;
     draw();
   };
 
   const zoomAt = (factor: number, at?: [number, number]) => {
+    s.taken = true;
     const before = viewport();
     const p = at ?? [s.size[0] / 2, s.size[1] / 2];
     const w0 = before?.unproject(p);
@@ -1085,9 +1090,18 @@ export function TimeDeck(props: TimeDeckProps) {
     s.posVersion++;
     s.rawVersion++;
     relift();
-    if (!s.framed) frame();
+    // Framed again as the network grows, like the plane's own camera.
+    if (!s.framed || (!s.taken && netRef.current.size > 1.25 * s.framed)) frame();
     else draw();
   }
+  // Another network: its nodes stand elsewhere in the list, so nothing new is
+  // drawn until the plane has placed them — and the same present may be another
+  // slice, which is no travel.
+  useEffect(() => {
+    s.positions = null;
+    s.front = latest.current.present[0];
+    lastRead.current = 0;
+  }, [net, s]);
   useEffect(() => plane.subscribe(() => {
     // The layout moves every frame while it runs; the deck follows four times
     // a second — reading positions back off the GPU is not free.
@@ -1182,6 +1196,7 @@ export function TimeDeck(props: TimeDeckProps) {
       drag.moved = true;
       drag.x = e.clientX; drag.y = e.clientY;
       const unit = 2 ** s.zoom;
+      s.taken = true;
       s.target[0] -= dx / unit;
       s.target[1] += dy / unit;
       draw();

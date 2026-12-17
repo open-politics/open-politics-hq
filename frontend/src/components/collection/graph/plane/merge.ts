@@ -107,7 +107,7 @@ export function merge(base: Network, decisions: readonly MergeDecision[]): View 
   for (let u = 0; u < U; u++) {
     const list = members[u];
     const h = head.get(u) ?? list[0];
-    memberIds.push(...list);
+    for (const i of list) memberIds.push(i);
     memberOffsets[u + 1] = memberIds.length;
     id.push(base.id[h]);
     name.push(label.get(u) ?? base.name[h]);
@@ -134,7 +134,7 @@ export function merge(base: Network, decisions: readonly MergeDecision[]): View 
     count[u] = 1;
     t0.push(list.length === 1 ? base.t0[h] : lo);
     t1.push(list.length === 1 ? base.t1[h] : hi);
-    annIds.push(...anns);
+    anns.forEach((a) => annIds.push(a));
     annOffsets[u + 1] = annIds.length;
     placeOffsets[u + 1] = placeCoord.length;
   }

@@ -2,10 +2,10 @@
  * Network — a run's graph as typed arrays, indexed by position.
  *
  * The wire (`backend graph/network.py`) ships columns: one list per channel,
- * small integers where a string repeats. This decodes them once into the shape
- * the GPU and every layer above it read — a node IS its index, so colours,
- * sizes, positions, clusters and selections are all parallel arrays and no
- * layer ever walks objects.
+ * small integers where a string repeats — whole, or in parts that add up
+ * (`Growing`). This decodes them into the shape the GPU and every layer above
+ * it read — a node IS its index, so colours, sizes, positions, clusters and
+ * selections are all parallel arrays and no layer ever walks objects.
  *
  *   node i     id[i] · name[i] · type[i] → types · kind[i] · frequency[i] …
  *   link j     source[j] → target[j] · linkKind[j] · predicate[j] · weight[j]
@@ -17,8 +17,13 @@
  * cosmos today, deck.gl beside it — reads the same thing.
  */
 
+/** A part of a network. Rows sent before come first, under the numbers they
+ *  have (`again`); the rest are new and take the next. */
 export interface NetworkWire {
+  /** A network of its own, in place of whatever came before. */
+  first: boolean;
   nodes: {
+    again: number[];
     id: string[];
     name: string[];
     type: number[];
@@ -38,12 +43,14 @@ export interface NetworkWire {
     };
   };
   edges: {
+    again: number[];
     source: number[];
     target: number[];
     kind: number[];
     predicate: number[];
     weight: number[];
   };
+  /** Strings and coordinates not sent before. */
   vocab: {
     type: string[];
     edge_kind: string[];
@@ -56,9 +63,8 @@ export interface NetworkWire {
   /** Each annotation's asset, and that asset's own timestamp (epoch s). */
   assets: { annotation: number[]; asset: number[]; time: (number | null)[] };
   dropped_edges: number;
-  /** `newest`: a first look, built from that many of the run's latest
-   *  annotations; the whole graph follows. Absent or null: the whole. */
-  meta: { ms: number; capped: boolean; newest?: number | null };
+  /** `read`: how many of the run's annotations are in, newest first. */
+  meta: { read: number; ms: number; capped: boolean };
 }
 
 export type NodeKind = 'entity' | 'occurrence';
@@ -123,8 +129,8 @@ export interface Network {
 
   readonly droppedEdges: number;
   readonly capped: boolean;
-  /** How many of the newest annotations this first look reads; null: all. */
-  readonly newest: number | null;
+  /** How many of the run's annotations are in it. */
+  readonly read: number;
   readonly buildMs: number;
 }
 
@@ -160,57 +166,174 @@ export function assemble(parts: NetworkParts): Network {
   return { ...parts, size: n, links: m, index, adjOffsets, adjLinks, adjNodes };
 }
 
+/** Rows into a column: those sent before in their place, the rest at the end. */
+function put<T>(column: T[], again: readonly number[], rows: readonly T[]) {
+  for (let r = 0; r < again.length; r++) column[again[r]] = rows[r];
+  for (let r = again.length; r < rows.length; r++) column.push(rows[r]);
+}
+
+function append<T>(list: T[], more: readonly T[]) {
+  for (const x of more) list.push(x);
+}
+
+/**
+ * Growing — a network while its parts arrive.
+ *
+ * Only lists: what each row says was decided before it was sent. `network()` is
+ * the graph so far, a value of its own that later parts do not touch — and the
+ * same one, row for row, as if it had come whole.
+ */
+export class Growing {
+  /** How many of the run's annotations are in. */
+  read = 0;
+  private id: string[] = [];
+  private name: string[] = [];
+  private type: number[] = [];
+  private kind: number[] = [];
+  private frequency: number[] = [];
+  private sizeHint: (number | null)[] = [];
+  private t0: (string | null)[] = [];
+  private t1: (string | null)[] = [];
+  /** Annotation by annotation, the node it is behind. */
+  private annNode: number[] = [];
+  private annId: number[] = [];
+  /** Place claims as they came; a node's are `placeAt[i] .. placeTo[i])`. */
+  private claims = { coord: [] as number[], rung: [] as number[], from: [] as (string | null)[], to: [] as (string | null)[], end: [] as number[] };
+  private placeAt: number[] = [];
+  private placeTo: number[] = [];
+
+  private source: number[] = [];
+  private target: number[] = [];
+  private linkKind: number[] = [];
+  private predicate: number[] = [];
+  private weight: number[] = [];
+
+  private vocab: NetworkWire['vocab'] = { type: [], edge_kind: [], predicate: [], node_kind: [], rung: [], coord: [] };
+  private assetOf = new Map<number, number>();
+  private assetTime = new Map<number, number>();
+  private droppedEdges = 0;
+  private meta: NetworkWire['meta'] = { read: 0, ms: 0, capped: false };
+
+  /** Nodes so far. */
+  get size(): number { return this.id.length; }
+
+  add(w: NetworkWire): void {
+    if (w.first) Object.assign(this, new Growing());
+    const { nodes, edges, vocab } = w;
+    const before = this.id.length;
+
+    put(this.id, nodes.again, nodes.id);
+    put(this.name, nodes.again, nodes.name);
+    put(this.type, nodes.again, nodes.type);
+    put(this.kind, nodes.again, nodes.kind);
+    put(this.frequency, nodes.again, nodes.frequency);
+    put(this.sizeHint, nodes.again, nodes.size);
+    put(this.t0, nodes.again, nodes.t0);
+    put(this.t1, nodes.again, nodes.t1);
+
+    const { ann, places } = nodes;
+    const claimed = this.claims.coord.length;
+    for (let r = 0; r < nodes.id.length; r++) {
+      const i = r < nodes.again.length ? nodes.again[r] : before + r - nodes.again.length;
+      // A row brings the annotations new to it, and its places as they are now.
+      for (let k = ann.offsets[r]; k < ann.offsets[r + 1]; k++) { this.annNode.push(i); this.annId.push(ann.ids[k]); }
+      this.placeAt[i] = claimed + places.offsets[r];
+      this.placeTo[i] = claimed + places.offsets[r + 1];
+    }
+    append(this.claims.coord, places.coord);
+    append(this.claims.rung, places.rung);
+    append(this.claims.from, places.from);
+    append(this.claims.to, places.to);
+    append(this.claims.end, places.end);
+
+    put(this.source, edges.again, edges.source);
+    put(this.target, edges.again, edges.target);
+    put(this.linkKind, edges.again, edges.kind);
+    put(this.predicate, edges.again, edges.predicate);
+    put(this.weight, edges.again, edges.weight);
+
+    append(this.vocab.type, vocab.type);
+    append(this.vocab.edge_kind, vocab.edge_kind);
+    append(this.vocab.predicate, vocab.predicate);
+    append(this.vocab.rung, vocab.rung);
+    append(this.vocab.coord, vocab.coord);
+    this.vocab.node_kind = vocab.node_kind;
+    w.assets.annotation.forEach((a, k) => {
+      const asset = w.assets.asset[k];
+      this.assetOf.set(a, asset);
+      const t = w.assets.time[k];
+      if (t != null) this.assetTime.set(asset, t * 1000);
+    });
+    this.droppedEdges += w.dropped_edges;
+    this.meta = w.meta;
+    this.read = w.meta.read;
+  }
+
+  network(): Network {
+    const n = this.id.length;
+    const { vocab, claims } = this;
+
+    const annOffsets = new Uint32Array(n + 1);
+    for (const i of this.annNode) annOffsets[i + 1]++;
+    for (let i = 0; i < n; i++) annOffsets[i + 1] += annOffsets[i];
+    const fill = annOffsets.slice(0, n);
+    const annIds = new Int32Array(this.annId.length);
+    for (let k = 0; k < annIds.length; k++) annIds[fill[this.annNode[k]]++] = this.annId[k];
+
+    const placeOffsets = new Uint32Array(n + 1);
+    for (let i = 0; i < n; i++) placeOffsets[i + 1] = placeOffsets[i] + this.placeTo[i] - this.placeAt[i];
+    const held = placeOffsets[n];
+    const placeCoord = new Uint32Array(held), placeRung = new Uint8Array(held), placeEnd = new Uint8Array(held);
+    const placeFrom: (string | null)[] = new Array(held), placeTo: (string | null)[] = new Array(held);
+    for (let i = 0, p = 0; i < n; i++) {
+      for (let k = this.placeAt[i]; k < this.placeTo[i]; k++, p++) {
+        placeCoord[p] = claims.coord[k]; placeRung[p] = claims.rung[k]; placeEnd[p] = claims.end[k];
+        placeFrom[p] = claims.from[k]; placeTo[p] = claims.to[k];
+      }
+    }
+    const coords = new Float32Array(vocab.coord.length * 2);
+    vocab.coord.forEach(([lat, lon], c) => { coords[2 * c] = lat; coords[2 * c + 1] = lon; });
+
+    return assemble({
+      id: this.id.slice(),
+      name: this.name.slice(),
+      type: Uint16Array.from(this.type),
+      types: vocab.type.slice(),
+      kind: Uint8Array.from(this.kind),
+      kinds: vocab.node_kind as NodeKind[],
+      frequency: Float32Array.from(this.frequency),
+      sizeHint: Float32Array.from(this.sizeHint, nan),
+      members: new Uint32Array(n).fill(1),
+      t0: this.t0.slice(),
+      t1: this.t1.slice(),
+      source: Uint32Array.from(this.source),
+      target: Uint32Array.from(this.target),
+      linkKind: Uint8Array.from(this.linkKind),
+      linkKinds: vocab.edge_kind.slice(),
+      predicate: Uint16Array.from(this.predicate),
+      predicates: vocab.predicate.slice(),
+      weight: Float32Array.from(this.weight),
+      annOffsets,
+      annIds,
+      assetOf: new Map(this.assetOf),
+      assetTime: new Map(this.assetTime),
+      placeOffsets, placeCoord, placeRung, placeFrom, placeTo, placeEnd,
+      rungs: vocab.rung.slice() as PlaceRung[],
+      coords,
+      coordNames: vocab.coord.map((c) => c[2]),
+      droppedEdges: this.droppedEdges,
+      capped: this.meta.capped,
+      read: this.read,
+      buildMs: this.meta.ms,
+    });
+  }
+}
+
+/** A network that comes whole. */
 export function decodeNetwork(w: NetworkWire): Network {
-  const n = w.nodes.id.length;
-
-  const assetOf = new Map<number, number>();
-  const assetTime = new Map<number, number>();
-  w.assets.annotation.forEach((a, k) => {
-    const asset = w.assets.asset[k];
-    assetOf.set(a, asset);
-    const t = w.assets.time[k];
-    if (t != null) assetTime.set(asset, t * 1000);
-  });
-  const coords = new Float32Array(w.vocab.coord.length * 2);
-  w.vocab.coord.forEach(([lat, lon], c) => { coords[2 * c] = lat; coords[2 * c + 1] = lon; });
-
-  return assemble({
-    id: w.nodes.id,
-    name: w.nodes.name,
-    type: Uint16Array.from(w.nodes.type),
-    types: w.vocab.type,
-    kind: Uint8Array.from(w.nodes.kind),
-    kinds: w.vocab.node_kind as NodeKind[],
-    frequency: Float32Array.from(w.nodes.frequency),
-    sizeHint: Float32Array.from(w.nodes.size, nan),
-    members: new Uint32Array(n).fill(1),
-    t0: w.nodes.t0,
-    t1: w.nodes.t1,
-    source: Uint32Array.from(w.edges.source),
-    target: Uint32Array.from(w.edges.target),
-    linkKind: Uint8Array.from(w.edges.kind),
-    linkKinds: w.vocab.edge_kind,
-    predicate: Uint16Array.from(w.edges.predicate),
-    predicates: w.vocab.predicate,
-    weight: Float32Array.from(w.edges.weight),
-    annOffsets: Uint32Array.from(w.nodes.ann.offsets),
-    annIds: Int32Array.from(w.nodes.ann.ids),
-    assetOf,
-    assetTime,
-    placeOffsets: Uint32Array.from(w.nodes.places.offsets),
-    placeCoord: Uint32Array.from(w.nodes.places.coord),
-    placeRung: Uint8Array.from(w.nodes.places.rung),
-    placeFrom: w.nodes.places.from,
-    placeTo: w.nodes.places.to,
-    placeEnd: Uint8Array.from(w.nodes.places.end),
-    rungs: w.vocab.rung as PlaceRung[],
-    coords,
-    coordNames: w.vocab.coord.map((c) => c[2]),
-    droppedEdges: w.dropped_edges,
-    capped: w.meta.capped,
-    newest: w.meta.newest ?? null,
-    buildMs: w.meta.ms,
-  });
+  const growing = new Growing();
+  growing.add(w);
+  return growing.network();
 }
 
 // ─── Reading a network ───────────────────────────────────────────────────────

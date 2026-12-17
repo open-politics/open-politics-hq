@@ -10,15 +10,15 @@
  * The result is a plain `Network`, so every channel, layer and the plane
  * itself read it unchanged; `View` adds the way back to the nodes underneath.
  *
- * **Ids outlive the partition.** A live run re-clusters on every refresh and
- * Louvain's community numbers mean nothing from one run of it to the next. So
- * a group's id is its *head* — its most frequent member: `group:<head id>`.
+ * **Ids outlive the partition.** A growing network is clustered again at every
+ * step and Louvain's community numbers mean nothing from one run of it to the
+ * next. So a group's id is its *head* (`Communities.heads`): `group:<head id>`.
  * The same group found again keeps its id, and its place on screen; a group
  * and the sub-group holding its head share one, so opening a group leaves that
  * part of it where it was. What is expanded is remembered the same way
  * (`Expansion`: head + depth on the head's path), not by community number.
  */
-import { groupPath, tagsOf, type Communities } from './communities';
+import { canonicalKey, groupPath, tagsOf, type Communities } from './communities';
 import { assemble, type Network } from './network';
 
 export interface View {
@@ -70,20 +70,12 @@ export function expansionOf(view: View, c: Communities, key: string, minGroup = 
   return depth < 0 ? null : { head: head!, depth };
 }
 
-/** Every group key on any node's path → its head's node id: the most frequent
- *  member, ties to the lower index. One pass over the network. */
+/** Every group's key → its head's node id. */
 export function headsOf(base: Network, c: Communities, minGroup = 3): Map<string, string> {
-  const best = new Map<string, number>();
-  for (let i = 0; i < base.size; i++) {
-    for (const key of groupPath(c, i, minGroup)) {
-      const b = best.get(key);
-      if (b === undefined || base.frequency[i] > base.frequency[b] || (base.frequency[i] === base.frequency[b] && i < b)) {
-        best.set(key, i);
-      }
-    }
-  }
   const out = new Map<string, string>();
-  best.forEach((i, key) => out.set(key, base.id[i]));
+  c.heads.forEach((heads, l) => heads.forEach((i, g) => {
+    if (c.sizes[l][g] >= minGroup) out.set(canonicalKey(c, l, i), base.id[i]);
+  }));
   return out;
 }
 
@@ -154,7 +146,7 @@ export function collapse(
 
   for (let u = 0; u < U; u++) {
     const list = members[u];
-    memberIds.push(...list);
+    for (const i of list) memberIds.push(i);
     memberOffsets[u + 1] = memberIds.length;
     const key = keyOf[u];
     if (key == null) {
@@ -193,7 +185,7 @@ export function collapse(
       type[u] = best; kind[u] = 0;
       frequency[u] = freq; sizeHint[u] = NaN; count[u] = list.length;
       t0.push(lo); t1.push(hi);
-      annIds.push(...anns);
+      anns.forEach((a) => annIds.push(a));
     }
     annOffsets[u + 1] = annIds.length;
     placeOffsets[u + 1] = placeCoord.length;

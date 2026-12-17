@@ -8,7 +8,9 @@ import { merge } from './merge';
  *   asked as one group with Donald Trump as its head.
  */
 const wire: NetworkWire = {
+  first: true,
   nodes: {
+    again: [],
     id: ['dt', 'tr', 'pt'],
     name: ['Donald Trump', 'Trump', 'President Trump'],
     type: [0, 0, 0],
@@ -20,14 +22,14 @@ const wire: NetworkWire = {
     ann: { offsets: [0, 1, 2, 3], ids: [10, 11, 12] },
     places: { offsets: [0, 0, 0, 0], coord: [], rung: [], from: [], to: [], end: [] },
   },
-  edges: { source: [], target: [], kind: [], predicate: [], weight: [] },
+  edges: { again: [], source: [], target: [], kind: [], predicate: [], weight: [] },
   vocab: {
     type: ['Person'], edge_kind: [], predicate: [], node_kind: ['entity'],
     rung: [], coord: [],
   },
   assets: { annotation: [10, 11, 12], asset: [100, 101, 102], time: [0, 0, 0] },
   dropped_edges: 0,
-  meta: { ms: 1, capped: false },
+  meta: { read: 1, ms: 1, capped: false },
 };
 
 const net = decodeNetwork(wire);
