@@ -51,7 +51,7 @@ import { NetworkService, RunsService, type AnnotationSchemaRead } from '@/client
 import { cn } from '@/lib/utils';
 import {
   HUD_GLASS, HUD_INPUT, HUD_LABEL, HUD_NUM, HUD_PROSE, HUD_SURFACE, HudButton, HudGain, HudGroup, HudLiveDot,
-  HudSegmented, HudStat,
+  HudProgress, HudSegmented, HudStat,
 } from '@/components/ui/chrome';
 import { resolveEntityColor } from '@/lib/annotations/colors';
 import { resolveVarToRgba, useThemeVersion } from '@/lib/theme/cssColor';
@@ -75,9 +75,9 @@ import {
   groupsAt, groupColors, identity, inheritFrom, keyIndex, linkArrows, linkColors, linkStrength, linkWidths, merge,
   nodeKey,
   linksOf, louvain, membersOf, neighbours, nodeTimes, pointColors, pointSizes, positionsById,
-  publishedAt, topLevel, topRanks, typeCounts, visibility,
+  publishedAt, topHues, topLevel, topRanks, typeCounts, visibility,
   annotationsWhen, ownIn, presenceOf, presentIn, sliceSpan,
-  type Expansion, type Grain, type Network, type Palette, type PlaneHandle, type PlacePreset,
+  type Communities, type Expansion, type Grain, type Network, type Palette, type PlaneHandle, type PlacePreset,
   type Rgba,
 } from '@/components/collection/graph/plane';
 import { DRILL_W, DrillColumn } from '../drill/DrillColumn';
@@ -95,6 +95,7 @@ import { useValueTerms, valueKey } from './useValueTerms';
 import { useReadings } from './useReadings';
 import { RoomReading } from './RoomReading';
 import { networkTarget } from './barTarget';
+import { Arriving } from './Arriving';
 import { useAnnotationRunStore } from '@/zustand_stores/useAnnotationRunStore';
 
 const DEFAULT_CONFIG: NetworkVizConfig = {
@@ -246,9 +247,15 @@ export function NetworkPanel({
   const slicing = deep && (config.view?.slicer ?? false);
 
   // ── Groups ────────────────────────────────────────────────────────────────
-  const communities = useMemo(() => (base ? louvain(base) : null), [base]);
+  // Found afresh in each network; what goes on from the last one keeps its name
+  // and its hue, so a growing graph does not change colours under the reader.
+  const lastGroups = useRef<{ net: Network; communities: Communities } | null>(null);
+  const communities = useMemo(() => (base ? louvain(base, lastGroups.current) : null), [base]);
+  useEffect(() => { if (base && communities) lastGroups.current = { net: base, communities }; }, [base, communities]);
   const ranks = useMemo(
     () => (base && communities ? topRanks(base, communities, MIN_GROUP) : null), [base, communities]);
+  const hues = useMemo(
+    () => (base && communities ? topHues(base, communities, MIN_GROUP) : null), [base, communities]);
   const groups = useMemo(
     () => (base && communities ? groupsAt(base, communities, topLevel(communities), MIN_GROUP) : []),
     [base, communities]);
@@ -263,15 +270,15 @@ export function NetworkPanel({
 
   const hidden = useMemo(() => new Set(config.hidden_types ?? []), [config.hidden_types]);
 
-  // A group is named by its head — its most frequent member — wherever the
-  // reader keeps it (a set, a gain, a light): community numbers mean nothing
-  // once the network is clustered again; the head is found in its new group.
+  // A group is named by its head wherever the reader keeps it (a set, a gain, a
+  // light): community numbers mean nothing once the network is clustered
+  // again; the head is found in its new group.
   const groupOfNode = useMemo(() => {
     const out = new Int32Array(base?.size ?? 0).fill(-1);
     groups.forEach((g, k) => { for (const i of g.members) out[i] = k; });
     return out;
   }, [base, groups]);
-  const headOf = useCallback((g: { members: number[] }) => base?.id[g.members[0]] ?? '', [base]);
+  const headOf = useCallback((g: { head: number }) => base?.id[g.head] ?? '', [base]);
   const groupByHead = useCallback((head: string) => {
     const i = base?.index.get(head);
     return i === undefined ? undefined : groups[groupOfNode[i]];
@@ -299,7 +306,7 @@ export function NetworkPanel({
     return roomDocuments(base, mask);
   }, [base]);
   const valueTerms = useValueTerms({
-    infospaceId, runId, terms: allTerms, version: stream.shownKey, names: raw?.name, documentsOf,
+    infospaceId, runId, terms: allTerms, version: stream.version, names: raw?.name, documentsOf,
   });
   // A graded term's weights per annotation, folded once per network onto its
   // nodes — the field a set's degree is made of (`plane/fields`).
@@ -425,6 +432,12 @@ export function NetworkPanel({
   const net = view?.net ?? null;
   const rankOf = useCallback(
     (u: number) => (view && ranks ? ranks[view.memberIds[view.memberOffsets[u]]] : -1), [view, ranks]);
+  const groupHueOf = useCallback(
+    (u: number) => (view && hues ? hues[view.memberIds[view.memberOffsets[u]]] : -1), [view, hues]);
+  /** The stream a unit belongs to, by its hue: the largest groups, each with a
+   *  hue to itself. The rest are in none. */
+  const streamOf = useCallback(
+    (u: number) => (rankOf(u) < GROUP_HUES.length ? groupHueOf(u) : -1), [rankOf, groupHueOf]);
   // Whatever appears starts where its group was — opening a group, folding
   // one, or leaving the groups view for time or the map.
   const inherit = useMemo(
@@ -516,9 +529,8 @@ export function NetworkPanel({
     if (!net) return null;
     // Deep, a group's colour is its stream through time — so past the palette
     // a group goes quiet rather than borrowing a hue another stream wears.
-    const colors = core === 'groups' ? groupColors(net, rankOf, palette)
-      : deep && deepColor === 'groups'
-        ? groupColors(net, (u) => { const r = rankOf(u); return r < GROUP_HUES.length ? r : -1; }, palette)
+    const colors = core === 'groups' ? groupColors(net, groupHueOf, palette)
+      : deep && deepColor === 'groups' ? groupColors(net, streamOf, palette)
         : pointColors(net, palette);
     const links = linkColors(net, palette);
     if (quiet && geography) {
@@ -541,7 +553,7 @@ export function NetworkPanel({
       linkArrows: linkArrows(net),
       linkStrength: linkStrength(net),
     };
-  }, [net, palette, core, rankOf, quiet, geography, deep, deepColor, stops, litParts, hueOf]);
+  }, [net, palette, core, groupHueOf, streamOf, quiet, geography, deep, deepColor, stops, litParts, hueOf]);
   const planeLook = useMemo(() => ({
     ...planeConfig,
     pointGreyoutOpacity: quiet ? 0.03 : 0.12,
@@ -742,7 +754,8 @@ export function NetworkPanel({
     return annotationsOf(net, subject.nodes);
   }, [net, subject, presence, timeline, win, timeChoice.source]);
   const pages = useAssetPages(
-    annotations && subject ? `network:${infospaceId}:${runId}:${stream.shownKey}:${core}:${subject.key}` : null,
+    // A growing graph has ever more behind the same thing.
+    annotations && subject ? `network:${infospaceId}:${runId}:${stream.shownKey}:${core}:${subject.key}:${annotations.length}` : null,
     (offset, limit) => NetworkService.networkAssets({
       infospaceId, runId, requestBody: { annotations: annotations!, offset, limit },
     }),
@@ -871,8 +884,14 @@ export function NetworkPanel({
 
   // ── Deep time: the present ────────────────────────────────────────────────
   // The present is the brushed window when there is one, else a single slice
-  // the wheel moves; travelling with a window moves the window.
-  const [front, setFront] = useState(0);
+  // the wheel moves; travelling with a window moves the window. Kept by its
+  // time: a growing run puts earlier slices in front of it.
+  const [front, setFront] = useState<number | null>(null);
+  const sliceAt = useCallback((t: number | null) => {
+    if (t == null) return 0;
+    const k = cells.findIndex((c) => c >= t);
+    return Math.max(0, k < 0 ? cells.length - 1 : k);
+  }, [cells]);
   const windowSlices = useCallback((w: Span): [number, number] => {
     if (!timeline) return [0, 0];
     const lo = Math.max(0, cells.findIndex((c) => c >= cellOf(w[0], timeline.grain)));
@@ -881,16 +900,15 @@ export function NetworkPanel({
     return [lo, hi];
   }, [cells, timeline]);
   const present = useMemo<[number, number]>(
-    () => (win ? windowSlices(win) : [Math.min(front, Math.max(0, cells.length - 1)), Math.min(front, Math.max(0, cells.length - 1))]),
-    [win, windowSlices, front, cells.length]);
+    () => (win ? windowSlices(win) : [sliceAt(front), sliceAt(front)]), [win, windowSlices, front, sliceAt]);
   // A window's start is where the wheel picks up once it is cleared.
-  useEffect(() => { if (win) setFront(windowSlices(win)[0]); }, [win, windowSlices]);
+  useEffect(() => { if (win) setFront(cells[windowSlices(win)[0]] ?? null); }, [win, windowSlices, cells]);
   const travel = useCallback((delta: number) => {
     if (!timeline || !cells.length) return;
     setPlaying(false);
     if (win) setWin(shiftWindow(win, delta, cells, timeline.grain));
-    else setFront((f) => Math.max(0, Math.min(cells.length - 1, f + delta)));
-  }, [timeline, cells, win]);
+    else setFront((t) => cells[Math.max(0, Math.min(cells.length - 1, sliceAt(t) + delta))]);
+  }, [timeline, cells, win, sliceAt]);
   const [deckApi, setDeckApi] = useState<DeckApi | null>(null);
   const [deckView, setDeckView] = useDraft(config.view?.deep ?? null, (deep) => setView({ deep: deep ?? undefined }));
   /** Deep time's cut, named by its slice's time. */
@@ -1297,7 +1315,7 @@ export function NetworkPanel({
   // The deck stands an anchor as a pillar through time; a room that reads
   // gathers nothing to stand.
   const deckAnchors = useMemo(() => anchorMarks.filter((a) => !a.reads), [anchorMarks]);
-  // Deep: the legend can single out one stream — a group's rank, or a type.
+  // Deep: the legend can single out one stream — a group's hue, or a type.
   const [solo, setSolo] = useState<number | null>(null);
   useEffect(() => { setSolo(null); }, [deep, deepColor]);
 
@@ -1312,10 +1330,10 @@ export function NetworkPanel({
       hint: base.types[base.type[i]] || undefined,
     }));
   }, [base, hidden]);
-  const groupItems = useMemo<RankItem[]>(() => groups.slice(0, LISTED).map((g, r) => ({
-    id: g.key, name: g.label, count: g.size, swatch: GROUP_HUES[r % GROUP_HUES.length],
+  const groupItems = useMemo<RankItem[]>(() => groups.slice(0, LISTED).map((g) => ({
+    id: g.key, name: g.label, count: g.size, swatch: GROUP_HUES[hues![g.head]],
     hint: `${g.size.toLocaleString()} nodes${expanded.has(g.key) ? ' · open' : ''}`,
-  })), [groups, expanded]);
+  })), [groups, hues, expanded]);
   const placeItems = useMemo<RankItem[]>(() => (geography?.places ?? []).slice(0, LISTED).map((p) => ({
     id: String(p.coord), name: p.name, count: p.nodes.length,
   })), [geography]);
@@ -1381,10 +1399,11 @@ export function NetworkPanel({
         }));
     }
     return groups.slice(0, GROUP_HUES.length)
-      .map((g, r) => ({
-        key: r, name: g.label, count: g.size, color: GROUP_HUES[r], gain: { kind: 'group' as GainKind, key: headOf(g) },
+      .map((g) => ({
+        key: hues![g.head], name: g.label, count: g.size, color: GROUP_HUES[hues![g.head]],
+        gain: { kind: 'group' as GainKind, key: headOf(g) },
       }));
-  }, [deep, deepColor, legend, hidden, groups, headOf]);
+  }, [deep, deepColor, legend, hidden, groups, hues, headOf]);
   /** Deep: what is drawn at full strength — a focused node and its
    *  neighbours, or a stream singled out in the key. */
   const emphasis = useMemo(() => {
@@ -1399,9 +1418,9 @@ export function NetworkPanel({
     }
     if (solo == null) return null;
     const e = new Uint8Array(net.size);
-    for (let i = 0; i < net.size; i++) e[i] = (deepColor === 'types' ? net.type[i] === solo : rankOf(i) === solo) ? 1 : 0;
+    for (let i = 0; i < net.size; i++) e[i] = (deepColor === 'types' ? net.type[i] === solo : streamOf(i) === solo) ? 1 : 0;
     return e;
-  }, [deep, net, focused, solo, deepColor, rankOf, selection, subject, lit, bandLit]);
+  }, [deep, net, focused, solo, deepColor, streamOf, selection, subject, lit, bandLit]);
 
   const catalog = useMemo<Catalog | null>(() => (base ? {
     base,
@@ -1532,7 +1551,8 @@ export function NetworkPanel({
   const drilling = drill != null;
   /** The canvas the panel's cards leave open. */
   const openCanvas = { left: 288, top: 8, right: drilling ? DRILL_W + 16 : 8, bottom: timeline ? 52 : 8 };
-  const building = stream.status === 'building' || stream.status === 'connecting';
+  /** The graph on screen is not all of what it is about to be. */
+  const arriving = stream.stale || (!stream.whole && stream.progress != null);
 
   return (
     <div ref={root} className="@container/network relative h-full min-h-[420px] w-full overflow-hidden bg-background"
@@ -1930,7 +1950,7 @@ export function NetworkPanel({
 
       {/* ── Top-right: of how many ─────────────────────────────────────── */}
       {!drilling && (
-        <section className={cn(HUD_GLASS, 'absolute right-2 top-2 w-[176px] px-2.5 py-2 @max-[520px]/network:hidden')}>
+        <section className={cn(HUD_GLASS, 'absolute right-2 top-2 w-[176px] overflow-hidden px-2.5 py-2 @max-[520px]/network:hidden')}>
           <div className="flex items-baseline justify-between">
             <span className={cn(HUD_LABEL, 'text-hud-dim')}>
               {core === 'time' ? (deep ? 'Deep in time' : 'Over time') : core === 'geo' ? 'On the map' : 'Network'}
@@ -1960,8 +1980,8 @@ export function NetworkPanel({
               {base.capped && (
                 <p className={cn(HUD_PROSE, 'text-hud-dimmer')}>The most frequent {base.size.toLocaleString()} only.</p>
               )}
-              {base.newest != null && (
-                <p className={cn(HUD_PROSE, 'text-hud-dimmer')}>From the newest {base.newest.toLocaleString()} results so far.</p>
+              {!stream.whole && (
+                <p className={cn(HUD_PROSE, 'text-hud-dimmer')}>From the newest {base.read.toLocaleString()} results so far.</p>
               )}
             </div>
           )}
@@ -1969,6 +1989,10 @@ export function NetworkPanel({
                         value={config.max_nodes ? String(config.max_nodes) : 'all'}
                         onChange={(v) => setConfig({ max_nodes: v === 'all' ? null : Number(v) })}
                         options={BUDGETS} />
+          {/* A live run's next graph, while the last one stands. */}
+          <HudProgress className="absolute inset-x-0 bottom-0 rounded-none" label="The next graph"
+                       value={stream.whole && !stream.stale && stream.progress
+                         ? stream.progress.read / Math.max(1, stream.progress.total) : null} />
         </section>
       )}
 
@@ -2146,43 +2170,21 @@ export function NetworkPanel({
       {/* ── States ─────────────────────────────────────────────────────── */}
       {!base && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-          <div className={cn(HUD_SURFACE, 'pointer-events-auto max-w-[340px] rounded-lg px-4 py-3 text-center')}>
-            <p className={cn(HUD_PROSE, 'text-hud-dim')}>
-              {stream.error ? `The graph could not be built: ${stream.error}`
-                : building && stream.frame
-                  ? `Building the graph of ${stream.frame.totals.annotations.toLocaleString()} results…${stream.elapsedMs ? ` ${Math.round(stream.elapsedMs / 1000)}s` : ''}`
-                  : 'Opening the run…'}
-            </p>
-            {stream.error && (
-              <HudButton size="sm" className="mt-2" onClick={stream.refresh}>Try again</HudButton>
-            )}
-          </div>
+          <Arriving progress={stream.progress} onRetry={stream.refresh}
+                    error={stream.error && `The graph could not be built: ${stream.error}`} />
         </div>
       )}
-      {base && (stream.error || stream.stale || base.newest != null) && (
-        <div className={cn(HUD_GLASS, 'pointer-events-none absolute bottom-2 left-1/2 flex max-w-[92%] -translate-x-1/2 items-center gap-2 px-2.5 py-1')}>
-          <span className={cn(HUD_NUM, 'text-hud-dim')}>
-            {stream.error ? `The ${base.newest != null ? 'whole ' : ''}graph did not arrive: ${stream.error}` : (
-              <>
-                {base.newest != null && !stream.stale && (
-                  `Newest ${base.newest.toLocaleString()}${stream.frame ? ` of ${stream.frame.totals.annotations.toLocaleString()}` : ''} results · whole graph `
-                )}
-                {base.newest != null && !stream.stale ? 'building' : 'Building'}
-                {stream.elapsedMs ? ` · ${Math.round(stream.elapsedMs / 1000)}s` : '…'}
-              </>
-            )}
-          </span>
-          {stream.error && (
-            <HudButton size="sm" className="pointer-events-auto" onClick={stream.refresh}>Try again</HudButton>
-          )}
-        </div>
+      {base && (
+        <Arriving className="absolute left-1/2 -translate-x-1/2" style={{ bottom: openCanvas.bottom }}
+                  open={arriving || !!stream.error} progress={stream.progress} onRetry={stream.refresh}
+                  error={stream.error && `${stream.whole && !stream.stale ? 'Not up to date' : 'Stopped here'}: ${stream.error}`} />
       )}
       {resolution.error && (
         <div className={cn(HUD_GLASS, 'pointer-events-none absolute left-1/2 top-12 -translate-x-1/2 px-2.5 py-1')}>
           <span className={cn(HUD_PROSE, 'text-rose-600 dark:text-rose-400')}>{resolution.error}</span>
         </div>
       )}
-      {base && base.size === 0 && !stream.stale && (
+      {base && base.size === 0 && stream.whole && !stream.stale && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
           <div className={cn(HUD_SURFACE, 'max-w-[320px] rounded-lg px-4 py-3 text-center')}>
             <p className={cn(HUD_PROSE, 'text-hud-dim')}>
@@ -2191,7 +2193,7 @@ export function NetworkPanel({
           </div>
         </div>
       )}
-      {geography && geography.placed === 0 && base && base.size > 0 && (
+      {geography && geography.placed === 0 && base && base.size > 0 && stream.whole && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
           <div className={cn(HUD_SURFACE, 'max-w-[320px] rounded-lg px-4 py-3 text-center')}>
             <p className={cn(HUD_PROSE, 'text-hud-dim')}>

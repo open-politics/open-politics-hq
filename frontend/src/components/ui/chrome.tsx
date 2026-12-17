@@ -485,6 +485,43 @@ export function HudMeter({
 }
 
 /**
+ * How far something on its way is: a hairline that fills, where a meter's
+ * cells would step. At nothing yet it breathes; once there is nothing left to
+ * wait for (`null`) it runs full and goes.
+ */
+export function HudProgress({
+  value, label, className,
+}: {
+  /** 0…1. */
+  value: number | null;
+  /** What is on its way, for who cannot see the line. */
+  label: string;
+  className?: string;
+}) {
+  const at = value == null ? 1 : Math.max(0, Math.min(1, value));
+  return (
+    <div
+      role="progressbar"
+      aria-label={label}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={Math.round(at * 100)}
+      className={cn(
+        'h-0.5 w-full overflow-hidden rounded-full bg-hud-line-strong transition-opacity duration-500',
+        value === 0 && 'animate-pulse motion-reduce:animate-none',
+        value == null && 'opacity-0 delay-500',
+        className,
+      )}
+    >
+      <div
+        className={cn('h-full origin-left bg-hud-fg', at > 0 && 'transition-transform duration-700 ease-out motion-reduce:transition-none')}
+        style={{ transform: `scaleX(${at})` }}
+      />
+    </div>
+  );
+}
+
+/**
  * Whether a canvas is following its source. `live` pulses: the stream is open
  * and the next commit will repaint. `settled` is a reading that can no longer
  * change; `offline` a stream that dropped and is retrying.

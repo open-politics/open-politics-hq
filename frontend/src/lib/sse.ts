@@ -64,10 +64,9 @@ export async function resolveAuthHeaders(): Promise<Record<string, string>> {
  * Feed it decoded text as it arrives; it calls back once per complete frame —
  * the text between two blank lines. The pieces of a frame are kept apart
  * until its blank line arrives and joined once, so a frame costs its own
- * length. A run's network is one frame of tens of megabytes arriving in
- * thousands of chunks: appended to one string that was split again on every
- * chunk, it cost the square of that — seconds of main thread at 10 MB, a
- * minute and more at 40.
+ * length. A frame of tens of megabytes arrives in thousands of chunks:
+ * appended to one string that was split again on every chunk, it cost the
+ * square of that — seconds of main thread at 10 MB, a minute and more at 40.
  */
 export function frameReader(onFrame: (frame: string) => void): (decoded: string) => void {
   // The pieces of the frame being read, and a newline held back from the last

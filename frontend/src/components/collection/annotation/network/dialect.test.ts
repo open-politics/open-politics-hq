@@ -5,7 +5,9 @@ import { alternatives, keyOf, openField, read, resolve, spell } from './dialect'
 import { suggest, type Catalog, type FieldOption } from './suggest';
 
 const wire: NetworkWire = {
+  first: true,
   nodes: {
+    again: [],
     id: ['ann', 'bob', 'trump', 'trump2', 'acme'],
     name: ['Ann', 'Bob', 'Donald Trump', 'Trump Tower', 'Acme'],
     type: [0, 0, 0, 1, 1],
@@ -17,13 +19,13 @@ const wire: NetworkWire = {
     ann: { offsets: [0, 0, 0, 0, 0, 0], ids: [] },
     places: { offsets: [0, 0, 0, 0, 0, 0], coord: [], rung: [], from: [], to: [], end: [] },
   },
-  edges: { source: [], target: [], kind: [], predicate: [], weight: [] },
+  edges: { again: [], source: [], target: [], kind: [], predicate: [], weight: [] },
   vocab: {
     type: ['Person', 'Organization'], edge_kind: [], predicate: [], node_kind: ['entity'], rung: [], coord: [],
   },
   assets: { annotation: [], asset: [], time: [] },
   dropped_edges: 0,
-  meta: { ms: 1, capped: false },
+  meta: { read: 1, ms: 1, capped: false },
 };
 
 const field = (path: string, label: string, shape: FieldOption['shape'] = 'string'): FieldOption =>
