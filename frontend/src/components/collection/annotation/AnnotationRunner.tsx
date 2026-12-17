@@ -331,11 +331,21 @@ export default function AnnotationRunner({
       if (hasY && ax.y_min == null && ax.y_max == null) { ax.y_min = 1; ax.y_max = 10; }
       spec = { ...spec, axis: ax };
     }
-    const size = (spec?.size && typeof spec.size === 'object') ? spec.size : (PANEL_SIZE[type] ?? { w: 12, h: 8 });
+    // A type without a house size here keeps the one it is made with.
+    const size = (spec?.size && typeof spec.size === 'object') ? spec.size : PANEL_SIZE[type];
     applyPanelUpdates(created.id, { ...spec, size });
   };
 
   useSurfaceCommands('dashboard', {
+    // A panel of a type, made where there is none — what is shown next needs it.
+    show: (p) => {
+      if (p?.run_id != null && Number(p.run_id) !== activeRun?.id) return false;
+      const type = String(p?.type ?? 'network');
+      const panels = useAnnotationRunStore.getState().dashboardConfig?.panels ?? [];
+      if (panels.some((x: any) => x.type === type)) return;
+      createConfiguredPanel({ type, name: p?.name ?? type[0].toUpperCase() + type.slice(1) });
+      persistDashboard();
+    },
     addPanel: (p) => { createConfiguredPanel(p); persistDashboard(); },
     // Batch: create ALL panels in one gesture, then pack them into a tidy layout.
     addPanels: (p) => {
@@ -354,24 +364,7 @@ export default function AnnotationRunner({
       const panel = findPanelByRef(useAnnotationRunStore.getState().dashboardConfig?.panels ?? [], p);
       if (panel) { useAnnotationRunStore.getState().removePanel(panel.id); persistDashboard(); }
     },
-  }, { enabled: !!dashboardConfig });
-
-  // Every run opens on its overview — where, when and who, read from buckets,
-  // so it is fast at any size and fills live as rows land. Added as soon as
-  // the first row exists; nothing to configure.
-  useEffect(() => {
-    if (activeRun &&
-        dashboardConfig &&
-        (!dashboardConfig.panels || dashboardConfig.panels.length === 0) &&
-        (ledger.summary?.annotations ?? 0) > 0) {
-      addPanel({
-        type: 'overview',
-        name: 'Overview',
-        description: 'Where, when and who — the run at a glance',
-        settings: {},
-      });
-    }
-  }, [activeRun, dashboardConfig, ledger.summary?.annotations, addPanel]);
+  }, { enabled: !!dashboardConfig, showing: activeRun?.id });
 
   const [isSchemesCollapsed, setIsSchemesCollapsed] = useState(false);
   // Ctrl+P quick panel picker (keyboard-navigable).
@@ -600,6 +593,18 @@ export default function AnnotationRunner({
     const ids = new Set(runSchemeKey ? runSchemeKey.split(',').map(Number) : []);
     return allSchemas.filter((s) => ids.has(s.id));
   }, [runSchemeKey, allSchemas]);
+
+  // Every run opens on its network, full width; one whose schemas name nobody
+  // has none, and opens on its overview. Added as soon as the first row
+  // exists; nothing to configure.
+  useEffect(() => {
+    if (!activeRun || !dashboardConfig || dashboardConfig.panels?.length || !(ledger.summary?.annotations ?? 0)) return;
+    const names = (s: typeof runSchemes[number]) =>
+      !s.schema_map || !!s.schema_map.entity_paths?.length || !!s.schema_map.triplet_paths?.length;
+    addPanel(!runSchemes.length || runSchemes.some(names)
+      ? { type: 'network', name: 'Network', description: 'Who, what and where, linked', settings: {} }
+      : { type: 'overview', name: 'Overview', description: 'Where, when and who — the run at a glance', settings: {} });
+  }, [activeRun, dashboardConfig, ledger.summary?.annotations, addPanel, runSchemes]);
 
   // Handle field interactions from charts/visualizations - now just shows the asset
   const handleFieldInteraction = useCallback((result: FormattedAnnotation, fieldKey: string) => {

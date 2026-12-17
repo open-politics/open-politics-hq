@@ -25,7 +25,8 @@
 import { useDock, type DockKey } from '@/zustand_stores/storeDock'
 import { useObservations } from '@/zustand_stores/storeObservations'
 
-export type CommandHandler = (payload?: any) => void | Promise<void>
+/** `false`: not for what this surface shows — kept for the one that mounts next. */
+export type CommandHandler = (payload?: any) => void | false | Promise<void>
 
 /**
  * How long a dispatched-but-unhandled surface command waits for its surface to
@@ -54,7 +55,7 @@ class CommandRegistry {
       this.pending.delete(id)
       if (Date.now() - buffered.ts <= SURFACE_INTENT_TTL_MS) {
         try {
-          void run(buffered.payload)
+          if (run(buffered.payload) === false) this.pending.set(id, buffered)
         } catch (e) {
           console.error(`[commandRegistry] "${id}" threw on buffered flush`, e)
         }
@@ -101,7 +102,7 @@ class CommandRegistry {
       return
     }
     try {
-      void handler(payload)
+      if (handler(payload) === false) this.pending.set(id, { payload, ts: Date.now() })
     } catch (e) {
       console.error(`[commandRegistry] "${id}" threw`, e)
     }

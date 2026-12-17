@@ -187,7 +187,7 @@ export function MessageContentWithToolResults({
                 'organize',
                 'semantic_search',
                 'search_web', 'web_research',
-                'analysis_hub',
+                'analysis_hub', 'ask_run',
               ].includes(execution.tool_name);
 
               return (

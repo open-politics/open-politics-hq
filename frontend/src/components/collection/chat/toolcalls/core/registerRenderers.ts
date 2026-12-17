@@ -23,6 +23,7 @@ import { ListRunsRenderer } from '../renderers/ListRunsRenderer';
 import { WorkingMemoryRenderer } from '../renderers/WorkingMemoryRenderer';
 import { TasksRenderer } from '../renderers/TasksRenderer';
 import { AnalysisHubRenderer } from '../renderers/AnalysisHubRenderer';
+import { AnswerRenderer } from '../renderers/AnswerRenderer';
 import { ObserveRenderer } from '../renderers/ObserveRenderer';
 import { LoadRenderer } from '../renderers/LoadRenderer';
 import { CatalogueRenderer } from '../renderers/CatalogueRenderer';
@@ -52,6 +53,7 @@ export function initializeToolRenderers(): void {
   toolResultRegistry.register(GetRunDashboardRenderer);
   toolResultRegistry.register(ListRunsRenderer);
   toolResultRegistry.register(AnalysisHubRenderer);
+  toolResultRegistry.register(AnswerRenderer);
   // Live inline watcher for run/job progress (observe results).
   toolResultRegistry.register(ObserveRenderer);
   // Meta plumbing — one quiet line.

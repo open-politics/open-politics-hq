@@ -64,7 +64,7 @@ export default function AnnotationRunnerPage() {
   useSurfaceCommands('runner', {
     open: async (p) => {
       const id = Number(p?.run_id ?? p?.runId);
-      if (!Number.isFinite(id)) return;
+      if (!Number.isFinite(id) || id === activeRun?.id) return;
       let run = runs.find((r) => r.id === id) ?? null;
       if (!run && activeInfospace?.id) {
         try { run = await RunsService.getRun({ infospaceId: activeInfospace.id, runId: id }); }

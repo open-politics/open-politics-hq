@@ -65,7 +65,8 @@ export const quickSizeLabel = (size: QuickSize): string =>
 // Matches the old absolute defaults at the legacy geometry, fraction/px-based
 // so a finer grid yields proportionally larger unit counts (same visual size).
 const TYPE_DEFAULTS: Record<string, { wFrac: number; px: number }> = {
-  overview: { wFrac: 1, px: 760 }, // the front door: full width, map-tall
+  network: { wFrac: 1, px: 760 }, // the front door: full width
+  overview: { wFrac: 1, px: 760 }, // full width, map-tall
   table: { wFrac: 1, px: 900 }, // 12×6 legacy
   chart: { wFrac: 2 / 3, px: 750 }, // 8×5
   pie: { wFrac: 1 / 2, px: 600 }, // 6×4

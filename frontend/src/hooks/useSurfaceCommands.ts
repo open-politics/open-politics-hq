@@ -32,7 +32,11 @@ import { commandRegistry, type CommandHandler } from '@/lib/commandRegistry'
 export function useSurfaceCommands(
   namespace: string,
   handlers: Record<string, CommandHandler>,
-  options?: { enabled?: boolean },
+  options?: {
+    enabled?: boolean
+    /** What the surface shows. When it changes, what was kept for it runs. */
+    showing?: string | number | null
+  },
 ): void {
   const enabled = options?.enabled ?? true
   const ref = useRef(handlers)
@@ -47,5 +51,5 @@ export function useSurfaceCommands(
     return commandRegistry.registerSurface(namespace, stable)
     // Register once the surface is enabled; handlers stay fresh via the ref.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [namespace, enabled])
+  }, [namespace, enabled, options?.showing])
 }
