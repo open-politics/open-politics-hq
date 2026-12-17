@@ -3063,6 +3063,75 @@ async def _analysis_delete_schema(
     )
 
 
+@operation(path="analysis/ask", tags=["analysis", "network", "search"],
+           summary="Who did what, with whom, where and when in a run — answered with its sources, and lit up on its network.")
+async def ask_run(
+    ctx: Context,
+    run_id: Annotated[Optional[int], "The run to ask. Omitted: the one the user has open."] = None,
+    who: Annotated[Optional[List[str]], "Names of people, organizations, anything. Several: all in the same act. Either of two: 'Trump|Melania'."] = None,
+    what: Annotated[Optional[str], "The kind of act, in the run's own words; several with commas: 'meeting,visit,call'."] = None,
+    where: Annotated[Optional[str], "A place."] = None,
+    when: Annotated[Optional[str], "'2026', '2026-10', '2026-10-07', or a range: '2024..2026-03', '2024..', '..2024'."] = None,
+    says: Annotated[Optional[str], "Words the act itself contains."] = None,
+    between: Annotated[bool, "With two or more names: everything that connects them, also through someone or something in between — not only the acts they share."] = False,
+    types: Annotated[Optional[List[str]], "Only nodes of these types, as the run names them: ['Organization']."] = None,
+    q: Annotated[Optional[str], "Instead of the above, for anything they cannot say: the graph query itself.\n" + _gql_grammar()] = None,
+    title: Annotated[Optional[str], "The question in a few words, as it will stand on the network: 'Merz in Berlin, October'."] = None,
+) -> ToolResult:
+    """Ask a run who did what. The answer is read from its annotations, whatever its schema calls things: every act with its date, the people in it by role, place, quote and document. It lights up on the run's network in front of the user — the rest of the map stays.
+
+    USE IT for "what did X do in 2026", "who did X meet in Berlin", "what happened between X and Y", "what connects X and Y".
+    Where little is found it says what the same names are in at all, by kind and year: ask again in those words.
+    """
+    import asyncio
+
+    from sqlmodel import Session
+
+    from app.api.modules.annotation.overview import open_scope
+    from app.api.modules.graph import acts
+    from app.core.db import engine
+
+    with get_services() as services:
+        access = _gate(services)
+        query = (q or "").strip() or acts.question(
+            who or (), what, where, when, says, between=between, types=types or ())
+        if not run_id or not query:
+            missing = "a run_id" if not run_id else "something to ask for: who, what, where, when, says or q"
+            return ToolResult(
+                content=[TextContent(type="text", text=f"❌ ask_run needs {missing}")],
+                structured_content={"error": "missing_parameters"},
+            )
+
+        def read() -> Any:
+            with Session(engine) as session:
+                return acts.asked(open_scope(session, access, run_id), query)
+
+        try:
+            access.require_in_scope("run_ids", run_id)
+            found = await asyncio.to_thread(read)
+        except (LookupError, ValueError, HTTPException) as e:
+            detail = getattr(e, "detail", None) or str(e)
+            return ToolResult(
+                content=[TextContent(type="text", text=f"❌ {detail}")],
+                structured_content={"error": str(detail)},
+            )
+
+    title = title or ", ".join([*(who or ()), *(v for v in (what, where, when, says) if v)]) or query
+    return ToolResult(
+        content=[TextContent(type="text", text=found["told"])],
+        structured_content={
+            "kind": "answer", "run_id": run_id, "q": query, "title": title,
+            **found["card"],
+            **({"ui_directive": [
+                {"command": "navigate", "payload": {"to": f"/hq/infospaces/annotation-runner?runId={run_id}"}},
+                {"command": "runner:open", "payload": {"run_id": run_id}},
+                {"command": "dashboard:show", "payload": {"type": "network", "run_id": run_id}},
+                {"command": "graph:ask", "payload": {"run_id": run_id, "q": query, "name": title}},
+            ]} if found["nodes"] else {}),
+        },
+    )
+
+
 @operation(path="analysis", needs=("language",), posture="confirm", tags=["analysis", "schema", "runs"],
            summary="Author annotation schemas; start and list annotation runs; open dashboards; share.")
 async def analysis_hub(

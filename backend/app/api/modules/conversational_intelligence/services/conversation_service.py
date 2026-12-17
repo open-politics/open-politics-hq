@@ -63,6 +63,19 @@ def _enumerate_schema_paths(contract, prefix: str = "", leaves=None, arrays=None
     return leaves, arrays
 
 
+def _categories(run) -> str:
+    """The closed vocabularies a run's rows are sorted in — ``kind: meeting,
+    visit …`` — so a question asks in words the run has."""
+    from app.api.modules.annotation.schema_map import schema_map_for
+
+    found: dict[str, dict[str, None]] = {}
+    for schema in getattr(run, "target_schemas", None) or []:
+        for f in schema_map_for(schema.output_contract or {}).fields:
+            if f.enum and f.shape == "enum_string" and "[*]." in f.path:
+                found.setdefault(f.path.rsplit(".", 1)[-1], {}).update(dict.fromkeys(f.enum))
+    return "; ".join(f"{name}: {', '.join(list(words)[:60])}" for name, words in found.items())
+
+
 def create_mcp_context_token(user_id: int, infospace_id: int) -> str:
     """Creates a short-lived JWT to securely pass context to the MCP server."""
     expire = datetime.now(timezone.utc) + timedelta(
@@ -283,6 +296,7 @@ class IntelligenceConversationService:
                 full_tools = await self.get_universal_tools(user_id, infospace_id, api_keys)
                 schema_by_name = {t.get("name"): t for t in full_tools if t.get("name")}
                 tools = [dict(t) for t in C.HOT_CORE_TOOLS]
+                tools += C.resolve_load(C.AT_HAND, None, schema_by_name)[0]
                 # Sticky scenario: if a prior turn loaded one, re-preload its tools now so
                 # the model just acts instead of re-loading (the crux only expands mid-turn).
                 active_scenario = C.active_scenario_from_messages(messages)
@@ -332,6 +346,8 @@ class IntelligenceConversationService:
                     return self._op_inspect(args, messages)
                 if name == "navigate":
                     return self._op_navigate(args)
+                if name == "ask_run" and (current_focus or {}).get("kind") == "run":
+                    args = {"run_id": current_focus.get("id"), **{k: v for k, v in (args or {}).items() if v is not None}}
                 return await self.execute_tool_call(
                     name, args, user_id, infospace_id, api_keys, conversation_id
                 )
@@ -804,6 +820,8 @@ General principles:
             note = f" Its schema fields — use these for panel axes: {shown}{more}."
             if groups:
                 note += f" Array groups (graph source / explode / nested tables): {', '.join(g + '[*]' for g in groups[:8])}."
+            if words := _categories(run):
+                note += f" Its rows are sorted in these words (ask_run what=): {words}."
             # Which TOP-LEVEL fields actually have data (sampled) — so panels aren't built
             # on empty fields (a common cause of blank panels).
             populated = self._focus_populated_fields(run_id)

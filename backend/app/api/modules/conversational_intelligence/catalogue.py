@@ -443,6 +443,10 @@ def read_doc(path: str) -> str | None:
 # same shape ``get_universal_tools`` yields), so providers convert + expand them
 # uniformly.
 
+#: Operations at hand from the first message, beside the meta-tools: what a
+#: reader asks of the run in front of them should not wait for a browse.
+AT_HAND: tuple[str, ...] = ("ask_run",)
+
 HOT_CORE_TOOLS: list[dict] = [
     {
         "type": "mcp",

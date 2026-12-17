@@ -5,6 +5,8 @@
          behind a set of the graph's annotations; see :func:`network_assets`
     POST /infospaces/{iid}/runs/{run_id}/network/where    (JSON) — the assets
          whose annotations carry a value; see :func:`network_where`
+    POST /infospaces/{iid}/runs/{run_id}/network/find     (JSON) — the nodes
+         a graph query finds; see :func:`network_find`
     POST /infospaces/{iid}/runs/{run_id}/network/weigh    (JSON) — a number,
          or a meaning, as a weight per annotation; see :func:`network_weigh`
     POST /infospaces/{iid}/runs/{run_id}/network/describe (JSON) — some of the
@@ -48,6 +50,7 @@ from sqlmodel import Session
 
 from app.api.modules.annotation import live
 from app.api.modules.annotation import overview as ov
+from app.api.modules.graph import acts
 from app.api.modules.graph import network as net
 from app.api.modules.graph.reading import configure, grow
 from app.api.modules.identity_infospace_user.access import Access, Requires
@@ -301,6 +304,39 @@ def network_where(
         try:
             scope = ov.open_scope(session, access, run_id)
             return {"assets": net.assets_where(scope, body.path, body.op, body.values)}
+        except LookupError as e:
+            raise HTTPException(status_code=404, detail=str(e)) from e
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+# ─── Finding by question ─────────────────────────────────────────────────────
+
+
+class FindRequest(BaseModel):
+    q: str = Field(min_length=1, max_length=2000, description="A graph query (GQL).")
+    merge_maps: list[MergeMap] = Field(default_factory=list, description="Panel-local value aliases.")
+
+
+class NodesFound(BaseModel):
+    nodes: list[str] = Field(description="Ids, as the network names them.")
+    capped: bool = Field(description="There are more: only the newest documents were read.")
+
+
+@router.post("/{run_id}/network/find", response_model=NodesFound)
+def network_find(
+    *,
+    run_id: int,
+    body: FindRequest,
+    access: Access = Requires(scope=None),
+) -> Any:
+    """The nodes a graph query finds — the same query that narrows a network to
+    its answer, here to light the answer up inside the whole one."""
+    access.require_in_scope("run_ids", run_id)
+    with Session(engine) as session:
+        try:
+            scope = ov.open_scope(session, access, run_id, panel_merge_maps=body.merge_maps)
+            return acts.asked(scope, body.q)
         except LookupError as e:
             raise HTTPException(status_code=404, detail=str(e)) from e
         except ValueError as e:
