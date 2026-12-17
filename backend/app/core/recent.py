@@ -1,9 +1,9 @@
 """Recent — a bounded, least-recently-used map for per-process read caches.
 
 For results keyed by everything that determines them — a run's watermark among
-it — so an entry can never be stale, only evicted. The overview and network
-streams keep their last readings this way: reopening a panel on a run that has
-not changed costs nothing.
+it — so an entry can never be stale, only evicted. The overview stream keeps its
+last readings this way: reopening a panel on a run that has not changed costs
+nothing.
 """
 from __future__ import annotations
 

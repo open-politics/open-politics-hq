@@ -18,7 +18,8 @@ two ends; and the way back from a node to the documents that said it.
     assets  annotation → asset, and that asset's own timestamp
 
 Interned and columnar: one list per channel, small integers where a string
-repeats. Everything else about a node — its evidence, its places, its forwarded
+repeats. A graph goes out whole, or in parts that add up to it
+(:class:`Columns`). Everything else about a node — its evidence, its places, its forwarded
 properties — is read by opening the assets behind it (:func:`assets_of`), the
 same list the overview opens for a place or a name.
 
@@ -35,15 +36,16 @@ apart from the rest of it — a room's reading.
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
+from itertools import islice
 from typing import Any
 
 from sqlalchemy import text
 from sqlmodel import Session
 
-from app.api.modules.graph.schemas import GraphResultData
+from app.api.modules.graph.schemas import GraphEdgeData, GraphNodeData, GraphResultData
 
-__all__ = ["pack", "assets_of", "assets_where", "weigh", "about", "describe"]
+__all__ = ["Columns", "pack", "assets_of", "assets_where", "weigh", "about", "describe"]
 
 #: Node ``kind`` on the wire. Entities are the labelled nouns; occurrences the
 #: numerous connective tissue — the renderer treats them oppositely.
@@ -52,104 +54,140 @@ KINDS = ("entity", "occurrence")
 ENDS = (None, "from", "to")
 
 
-class _Vocab:
-    """Strings → small integers, first seen first."""
+class _Numbers[T: Hashable]:
+    """Things → 0, 1, 2…, first seen first."""
 
     def __init__(self) -> None:
-        self.index: dict[str, int] = {}
+        self.of: dict[T, int] = {}
+        self._told = 0
 
-    def __call__(self, value: str | None) -> int:
-        key = value or ""
-        i = self.index.get(key)
+    def __call__(self, thing: T) -> int:
+        i = self.of.get(thing)
         if i is None:
-            i = self.index[key] = len(self.index)
+            i = self.of[thing] = len(self.of)
         return i
 
-    @property
-    def values(self) -> list[str]:
-        return list(self.index)
+    def new(self) -> list[T]:
+        """Those numbered since this was last asked, in order."""
+        out = list(islice(self.of, self._told, None))
+        self._told = len(self.of)
+        return out
 
 
 def _round(v: float | None, digits: int = 5) -> float | None:
     return None if v is None else round(float(v), digits)
 
 
-def pack(session: Session, graph: GraphResultData) -> dict[str, Any]:
-    """*graph* as columns. Edges whose ends were cut by a node cap are dropped
-    here rather than shipped dangling — and counted, so the cut is visible."""
-    nodes = graph.nodes
-    at = {n.id: i for i, n in enumerate(nodes)}
-    types, edge_kinds, predicates, rungs = _Vocab(), _Vocab(), _Vocab(), _Vocab()
+class Columns:
+    """A graph on its way out as columns, in one part or many.
 
-    offsets, flat = [0], []
-    for n in nodes:
-        flat.extend(n.source_annotation_ids)
-        offsets.append(len(flat))
+    Every node, link, string and coordinate is numbered when it first goes out
+    and keeps that number. A part starts with the rows that changed since they
+    went — ``again``, their numbers — and the rest are new, taking the next
+    numbers in order. So whoever reads it keeps lists: a row takes the place of
+    the one it was, or is added at the end. Nothing is sent twice that did not
+    change, down to a row's annotations: those are the ones new to it.
+    """
 
-    # Places: only claims that geocoded — a place with no coordinate is
-    # unknown, not (0, 0), and the client could do nothing with it. Runs name
-    # few distinct places many times (922 coordinates behind 73k claims on run
-    # 433), so the coordinates are a table and each claim an index into it.
-    coords: dict[tuple[float, float], int] = {}
-    coord_rows: list[list[Any]] = []
-    p_offsets, p_coord, p_rung, p_from, p_to, p_end = [0], [], [], [], [], []
-    for n in nodes:
-        for p in n.places:
-            if p.lat is None or p.lon is None:
-                continue
-            key = (round(float(p.lat), 5), round(float(p.lon), 5))
-            c = coords.get(key)
-            if c is None:
-                c = coords[key] = len(coord_rows)
-                coord_rows.append([key[0], key[1], p.place])
-            p_coord.append(c)
-            p_rung.append(rungs(p.source))
-            p_from.append(p.from_)
-            p_to.append(p.to)
-            p_end.append(ENDS.index(p.end) if p.end in ENDS else 0)
-        p_offsets.append(len(p_coord))
+    def __init__(self, session: Session) -> None:
+        self._session = session
+        self._nodes, self._edges = _Numbers[Hashable](), _Numbers[Hashable]()
+        self._types, self._edge_kinds = _Numbers[str](), _Numbers[str]()
+        self._predicates, self._rungs = _Numbers[str](), _Numbers[str]()
+        # Runs name few distinct places many times (922 coordinates behind 73k
+        # claims on run 433), so the coordinates are a table and each claim an
+        # index into it.
+        self._coords = _Numbers[tuple[float, float]]()
+        self._coord_names: dict[tuple[float, float], str] = {}
+        self._first = True
 
-    source, target, kind, predicate, weight = [], [], [], [], []
-    dangling = 0
-    for e in graph.edges:
-        s, t = at.get(e.source), at.get(e.target)
-        if s is None or t is None:
-            dangling += 1
-            continue
-        source.append(s)
-        target.append(t)
-        kind.append(edge_kinds(getattr(e, "kind", None) or "relation"))
-        predicate.append(predicates(e.predicate))
-        weight.append(e.weight)
+    def part(
+        self, nodes: Mapping[Hashable, GraphNodeData], edges: Mapping[Hashable, GraphEdgeData],
+    ) -> dict[str, Any]:
+        """These rows, each under what identifies it from part to part. Edges
+        whose ends were cut by a node cap are dropped here rather than shipped
+        dangling — and counted, so the cut is visible."""
+        first, self._first = self._first, False
+        again, rows = self._ordered(self._nodes, nodes)
+        types, rungs = self._types, self._rungs
 
-    return {
-        "nodes": {
-            "id": [n.id for n in nodes],
-            "name": [n.name for n in nodes],
-            "type": [types(n.type) for n in nodes],
-            "kind": [KINDS.index(n.kind) if n.kind in KINDS else 0 for n in nodes],
-            "frequency": [n.frequency for n in nodes],
-            "size": [_round(getattr(n, "size", None), 4) for n in nodes],
-            "t0": [n.t0 for n in nodes],
-            "t1": [n.t1 for n in nodes],
-            "ann": {"offsets": offsets, "ids": flat},
-            "places": {
-                "offsets": p_offsets, "coord": p_coord, "rung": p_rung,
-                "from": p_from, "to": p_to, "end": p_end,
+        offsets, flat = [0], []
+        for n in rows:
+            flat.extend(n.source_annotation_ids)
+            offsets.append(len(flat))
+
+        # Places: only claims that geocoded — a place with no coordinate is
+        # unknown, not (0, 0), and the client could do nothing with it.
+        p_offsets, p_coord, p_rung, p_from, p_to, p_end = [0], [], [], [], [], []
+        for n in rows:
+            for p in n.places:
+                if p.lat is None or p.lon is None:
+                    continue
+                at = (round(float(p.lat), 5), round(float(p.lon), 5))
+                self._coord_names.setdefault(at, p.place)
+                p_coord.append(self._coords(at))
+                p_rung.append(rungs(p.source))
+                p_from.append(p.from_)
+                p_to.append(p.to)
+                p_end.append(ENDS.index(p.end) if p.end in ENDS else 0)
+            p_offsets.append(len(p_coord))
+
+        number = self._nodes.of
+        linked = {k: e for k, e in edges.items() if e.source in number and e.target in number}
+        links_again, links = self._ordered(self._edges, linked)
+
+        return {
+            "first": first,
+            "nodes": {
+                "again": again,
+                "id": [n.id for n in rows],
+                "name": [n.name for n in rows],
+                "type": [types(n.type or "") for n in rows],
+                "kind": [KINDS.index(n.kind) if n.kind in KINDS else 0 for n in rows],
+                "frequency": [n.frequency for n in rows],
+                "size": [_round(n.size, 4) for n in rows],
+                "t0": [n.t0 for n in rows],
+                "t1": [n.t1 for n in rows],
+                "ann": {"offsets": offsets, "ids": flat},
+                "places": {
+                    "offsets": p_offsets, "coord": p_coord, "rung": p_rung,
+                    "from": p_from, "to": p_to, "end": p_end,
+                },
             },
-        },
-        "edges": {
-            "source": source, "target": target, "kind": kind,
-            "predicate": predicate, "weight": weight,
-        },
-        "vocab": {
-            "type": types.values, "edge_kind": edge_kinds.values,
-            "predicate": predicates.values, "node_kind": list(KINDS),
-            "rung": rungs.values, "coord": coord_rows,
-        },
-        "assets": _annotation_assets(session, set(flat)),
-        "dropped_edges": dangling,
-    }
+            "edges": {
+                "again": links_again,
+                "source": [number[e.source] for e in links],
+                "target": [number[e.target] for e in links],
+                "kind": [self._edge_kinds(e.kind or "relation") for e in links],
+                "predicate": [self._predicates(e.predicate or "") for e in links],
+                "weight": [e.weight for e in links],
+            },
+            "vocab": {
+                "type": types.new(), "edge_kind": self._edge_kinds.new(),
+                "predicate": self._predicates.new(), "node_kind": list(KINDS),
+                "rung": rungs.new(),
+                "coord": [[*at, self._coord_names[at]] for at in self._coords.new()],
+            },
+            "assets": _annotation_assets(self._session, set(flat)),
+            "dropped_edges": len(edges) - len(links),
+        }
+
+    @staticmethod
+    def _ordered[R](numbers: _Numbers[Hashable], rows: Mapping[Hashable, R]) -> tuple[list[int], list[R]]:
+        """The rows that went out before, by their numbers, then the new ones,
+        numbered now."""
+        before = [k for k in rows if k in numbers.of]
+        again = [numbers(k) for k in before]
+        fresh = [k for k in rows if k not in numbers.of]
+        for k in fresh:
+            numbers(k)
+        return again, [rows[k] for k in (*before, *fresh)]
+
+
+def pack(session: Session, graph: GraphResultData) -> dict[str, Any]:
+    """A whole graph as columns: one part, index for index."""
+    return Columns(session).part(
+        {n.id: n for n in graph.nodes}, dict(enumerate(graph.edges)))
 
 
 def _annotation_assets(session: Session, ids: Iterable[int]) -> dict[str, list[Any]]:

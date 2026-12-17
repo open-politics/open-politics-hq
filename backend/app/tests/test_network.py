@@ -1,10 +1,11 @@
 """The network panel's graph — `graph/reading.py`, `graph/network.py`.
 
-Real Postgres, rolled back per test. Pins three things:
+Real Postgres, rolled back per test. Pins that:
 
 * windowing a projection by annotation gives the same graph at any window
   size — no array is split, none is read twice;
 * the columns the GPU reads are the graph the engine built, index for index;
+* sent in parts as it is read, it adds up to the graph sent whole;
 * a selection opens exactly the assets behind it, under the run's scope.
 """
 from __future__ import annotations
@@ -20,7 +21,7 @@ from app.api.modules.annotation import overview as ov
 from app.api.modules.graph import network as net
 from app.api.modules.graph.models import Canon, CanonEntry
 from app.api.modules.graph.reading import collect, configure
-from app.api.modules.graph.stream import collect_graph
+from app.api.modules.graph.stream import Facts, Growing, NodeRow, TripletRow, collect_graph
 from app.tests.test_graph_stream import (  # noqa: F401 — fixtures
     _annotation, _asset, _infospace, _run, _schema_with, _user, db, pg_engine,
 )
@@ -139,6 +140,81 @@ def test_columns_are_the_graph_index_for_index(world):
     times = dict(zip(wire["assets"]["annotation"], wire["assets"]["time"]))
     assert times[world.anns["A3"]] == 1772600767          # 2026-03-04T05:06:07Z
     assert times[world.anns["A1"]] is None
+
+
+def added(parts: list[dict]) -> types.SimpleNamespace:
+    """What a reader has after these parts, by the one rule there is: a row
+    takes the place of the one it was, or is added at the end."""
+    g = types.SimpleNamespace(nodes=[], edges=[], assets={})
+    vocab: dict[str, list] = {}
+    for part in parts:
+        if part["first"]:
+            g.nodes, g.edges, g.assets, vocab = [], [], {}, {}
+        for name, words in part["vocab"].items():
+            vocab.setdefault(name, []).extend(words)
+        a = part["assets"]
+        g.assets.update(zip(a["annotation"], zip(a["asset"], a["time"])))
+
+        n = part["nodes"]
+        ann, places = n["ann"], n["places"]
+        rows = []
+        for i, node_id in enumerate(n["id"]):
+            rows.append({
+                "id": node_id, "name": n["name"][i], "type": vocab["type"][n["type"][i]],
+                "ann": set(ann["ids"][ann["offsets"][i]:ann["offsets"][i + 1]]),
+                "places": [(*vocab["coord"][places["coord"][k]][:2], vocab["rung"][places["rung"][k]],
+                            places["from"][k], places["to"][k], places["end"][k])
+                           for k in range(places["offsets"][i], places["offsets"][i + 1])],
+                **{c: n[c][i] for c in ("kind", "frequency", "size", "t0", "t1")},
+            })
+        for at, row in zip(n["again"], rows):
+            assert g.nodes[at]["id"] == row["id"]
+            assert not g.nodes[at]["ann"] & row["ann"]          # an annotation is sent once
+            row["ann"] |= g.nodes[at]["ann"]
+            g.nodes[at] = row
+        g.nodes += rows[len(n["again"]):]
+
+        e = part["edges"]
+        links = [(e["source"][j], e["target"][j], vocab["edge_kind"][e["kind"][j]],
+                  vocab["predicate"][e["predicate"][j]], e["weight"][j]) for j in range(len(e["source"]))]
+        for at, link in zip(e["again"], links):
+            g.edges[at] = link
+        g.edges += links[len(e["again"]):]
+    return g
+
+
+def _parts(session, growing: Growing) -> list[dict]:
+    columns = net.Columns(session)
+    return [columns.part(*growing.part()) for _ in growing]
+
+
+@pytest.mark.parametrize("window", [1, 2, 3, 500])
+def test_parts_add_up_to_the_whole(world, window):
+    source, _ = configure(world.scope.query())
+    growing = Growing(world.db, world.scope.infospace_id, source,
+                      top_n_nodes=None, top_n_edges=None, window=window)
+    parts = _parts(world.db, growing)
+    assert added(parts) == added([net.pack(world.db, growing.graph())])
+    assert [p["first"] for p in parts] == [True] + [False] * (len(parts) - 1)
+    if window == 1:
+        assert len(parts) == len(world.assets) + 1 and any(p["nodes"]["again"] for p in parts)
+
+    # What a document says of everything in it reaches what it names.
+    ann = next(n for n in added(parts).nodes if n["name"] == "Ann")
+    assert ann["t0"].startswith("2026-02-01")
+
+
+def test_a_node_that_turns_out_to_be_an_occurrence_changes_its_links(world):
+    """Its links are of another kind then, also those no later row names."""
+    pay = TripletRow(annotation_id=world.anns["A1"], subject_name="TX-1", subject_type="Payment",
+                     predicate="payer", object_name="Ann", object_type="Person", object_role="payer")
+    own = NodeRow(annotation_id=world.anns["A2"], name="TX-1", type="Payment",
+                  facts=Facts(occurrence=True, label="EUR 4m"))
+    source = types.SimpleNamespace(windows=lambda size: iter([(1, [pay]), (1, [own])]))
+    growing = Growing(world.db, world.scope.infospace_id, source)
+    parts = _parts(world.db, growing)
+    assert parts[1]["edges"]["again"] == [0]
+    assert added(parts) == added([net.pack(world.db, growing.graph())])
 
 
 def test_places_ship_the_ladder_whole(world):
