@@ -1934,11 +1934,11 @@ export type kind2 = 'added' | 'removed' | 'retyped' | 'narrowed' | 'widened' | '
  */
 export type FieldCondition = {
     path: string;
-    operator: 'eq' | 'ne' | 'gt' | 'ge' | 'lt' | 'le' | 'in' | 'not_in' | 'contains' | 'not_contains' | 'between' | 'exists' | 'not_exists' | 'relational.cooccurs';
+    operator: 'eq' | 'ne' | 'gt' | 'ge' | 'lt' | 'le' | 'in' | 'not_in' | 'contains' | 'not_contains' | 'between' | 'exists' | 'not_exists' | 'names' | 'relational.cooccurs';
     value?: unknown;
 };
 
-export type operator = 'eq' | 'ne' | 'gt' | 'ge' | 'lt' | 'le' | 'in' | 'not_in' | 'contains' | 'not_contains' | 'between' | 'exists' | 'not_exists' | 'relational.cooccurs';
+export type operator = 'eq' | 'ne' | 'gt' | 'ge' | 'lt' | 'le' | 'in' | 'not_in' | 'contains' | 'not_contains' | 'between' | 'exists' | 'not_exists' | 'names' | 'relational.cooccurs';
 
 /**
  * What was actually injected at one path.
@@ -2019,6 +2019,17 @@ export type FindDuplicatesResponse = {
     pairs: Array<SimilarPairRead>;
     items_count: number;
     unique_count: number;
+};
+
+export type FindRequest = {
+    /**
+     * A graph query (GQL).
+     */
+    q: string;
+    /**
+     * Panel-local value aliases.
+     */
+    merge_maps?: Array<MergeMap>;
 };
 
 export type FlowCreate = {
@@ -2846,6 +2857,17 @@ export type NodeRole = {
     label?: (string | null);
     type_path?: (string | null);
     type_const?: (string | null);
+};
+
+export type NodesFound = {
+    /**
+     * Ids, as the network names them.
+     */
+    nodes: Array<(string)>;
+    /**
+     * There are more: only the newest documents were read.
+     */
+    capped: boolean;
 };
 
 /**
@@ -6864,6 +6886,16 @@ export type NetworkWhereData = {
 };
 
 export type NetworkWhereResponse = (AssetsWhere);
+
+export type NetworkFindData = {
+    infospaceId: number;
+    packageToken?: (string | null);
+    requestBody: FindRequest;
+    runId: number;
+    xPackageToken?: (string | null);
+};
+
+export type NetworkFindResponse = (NodesFound);
 
 export type NetworkWeighData = {
     infospaceId: number;
