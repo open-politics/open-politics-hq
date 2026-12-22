@@ -15,6 +15,9 @@ import { ToolResultRenderProps } from '../shared/types';
 interface Act {
   day: string | null;
   what: string;
+  /** What the schema has it say of itself: planned, alleged. Answers kept
+   *  from before it was told have none. */
+  says?: string[];
   name: string;
   who: Record<string, string[]>;
   where: string[];
@@ -30,6 +33,8 @@ interface Answer {
   total: number;
   documents: number;
   capped: boolean;
+  /** What of the question was not understood. */
+  notes?: string[];
   acts: Act[];
 }
 
@@ -60,6 +65,9 @@ function AnswerCard({ result, compact, onAssetClick }: ToolResultRenderProps) {
         <span className="min-w-0 flex-1 truncate font-medium">{a.title}</span>
         <span className="shrink-0 text-xs text-muted-foreground">{found}</span>
       </button>
+      {a.notes?.map((note) => (
+        <p key={note} className="border-t px-3 py-1.5 text-xs text-amber-600 dark:text-amber-400">{note}</p>
+      ))}
       {a.acts.length > 0 && (
         <ol className="divide-y border-t">
           {a.acts.slice(0, all ? undefined : SHOWN).map((act, k) => (
@@ -70,6 +78,7 @@ function AnswerCard({ result, compact, onAssetClick }: ToolResultRenderProps) {
               <div className="min-w-0 flex-1">
                 <div className="text-[13px] leading-snug">
                   <span className="font-medium">{act.what}</span>
+                  {!!act.says?.length && <span className="text-muted-foreground"> · {act.says.join(' · ')}</span>}
                   {' · '}{people(act.who).slice(0, 5).join(', ')}
                   {act.where.length > 0 && <span className="text-muted-foreground"> · {act.where.join(', ')}</span>}
                 </div>

@@ -15,8 +15,9 @@
  *   and tears them down on unmount. Because the operator often *navigates* to a
  *   surface and *drives* it in the same turn — two directives, one turn — a surface
  *   command dispatched before its page has mounted is **buffered** and flushed the
- *   moment the surface registers (see `pending`). This is what lets "open the asset
- *   manager, then reveal bundle 42" work as a single operator gesture.
+ *   moment the surface registers, in the order it came (see `pending`). This is what
+ *   lets "open the asset manager, then reveal bundle 42" work as a single operator
+ *   gesture — and two questions asked in one turn both arrive.
  *
  * Plain singleton (like `ToolResultRegistry`) so non-React callers use it
  * directly. Only `navigate` needs React scope (router.push) — a mount-only
@@ -41,26 +42,33 @@ interface BufferedIntent {
   ts: number
 }
 
+const fresh = (intent: BufferedIntent) => Date.now() - intent.ts <= SURFACE_INTENT_TTL_MS
+
 class CommandRegistry {
   private handlers = new Map<string, CommandHandler>()
-  // Surface commands dispatched before their surface mounted. Keyed by full
-  // `namespace:action` id; only the latest intent per verb is kept.
-  private pending = new Map<string, BufferedIntent>()
+  // Surface commands dispatched before their surface mounted, or that the one
+  // mounted was not for. Keyed by full `namespace:action` id, oldest first.
+  private pending = new Map<string, BufferedIntent[]>()
 
   register(id: string, run: CommandHandler): void {
     this.handlers.set(id, run)
-    // A surface just mounted — flush any intent that arrived while it was gone.
-    const buffered = this.pending.get(id)
-    if (buffered) {
-      this.pending.delete(id)
-      if (Date.now() - buffered.ts <= SURFACE_INTENT_TTL_MS) {
-        try {
-          if (run(buffered.payload) === false) this.pending.set(id, buffered)
-        } catch (e) {
-          console.error(`[commandRegistry] "${id}" threw on buffered flush`, e)
-        }
-      }
+    // A surface just mounted — flush what arrived while it was gone.
+    const waiting = this.pending.get(id) ?? []
+    this.pending.delete(id)
+    for (const intent of waiting.filter(fresh)) this.run(id, run, intent)
+  }
+
+  /** Run a handler; what it is not for waits for the surface that mounts next. */
+  private run(id: string, handler: CommandHandler, intent: BufferedIntent): void {
+    try {
+      if (handler(intent.payload) === false) this.keep(id, intent)
+    } catch (e) {
+      console.error(`[commandRegistry] "${id}" threw`, e)
     }
+  }
+
+  private keep(id: string, intent: BufferedIntent): void {
+    this.pending.set(id, [...(this.pending.get(id) ?? []).filter(fresh), intent])
   }
 
   /**
@@ -90,22 +98,13 @@ class CommandRegistry {
 
   dispatch(id: string, payload?: any): void {
     const handler = this.handlers.get(id)
-    if (!handler) {
-      // A namespaced surface command whose page hasn't mounted yet (the operator
-      // just navigated). Buffer it — the surface flushes it on register. A plain
-      // unknown command is almost always a typo, so warn on those instead.
-      if (id.includes(':')) {
-        this.pending.set(id, { payload, ts: Date.now() })
-      } else {
-        console.warn(`[commandRegistry] no handler registered for "${id}"`)
-      }
-      return
-    }
-    try {
-      if (handler(payload) === false) this.pending.set(id, { payload, ts: Date.now() })
-    } catch (e) {
-      console.error(`[commandRegistry] "${id}" threw`, e)
-    }
+    const intent = { payload, ts: Date.now() }
+    if (handler) this.run(id, handler, intent)
+    // A namespaced surface command whose page hasn't mounted yet (the operator
+    // just navigated). Buffer it — the surface flushes it on register. A plain
+    // unknown command is almost always a typo, so warn on those instead.
+    else if (id.includes(':')) this.keep(id, intent)
+    else console.warn(`[commandRegistry] no handler registered for "${id}"`)
   }
 
   has(id: string): boolean {

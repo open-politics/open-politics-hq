@@ -12,6 +12,16 @@ describe('a command for a surface', () => {
     gone();
   });
 
+  test('several wait, and run in the order they came', () => {
+    const got: unknown[] = [];
+    for (const q of ['first', 'second', 'third']) commandRegistry.dispatch('pane:ask', q);
+    const gone = commandRegistry.registerSurface('pane', { ask: (q) => { got.push(q); } });
+    expect(got).toEqual(['first', 'second', 'third']);
+    gone();
+    commandRegistry.registerSurface('pane', { ask: (q) => { got.push(q); } })();
+    expect(got).toHaveLength(3);
+  });
+
   test('is kept when what is open is not what it is for', () => {
     const got: string[] = [];
     const surface = (run: number) => commandRegistry.registerSurface('pane', {
