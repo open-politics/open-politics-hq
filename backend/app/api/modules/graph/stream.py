@@ -295,9 +295,10 @@ GraphAtom = TripletRow | NodeRow
 class GraphSource(Protocol):
     """Iterator shape that ``stream_graph`` consumes."""
 
-    def windows(self, size: int | None) -> Iterator[tuple[int, list[GraphAtom]]]:
+    def windows(self, size: int | None) -> Iterator[tuple[int, int | None, list[GraphAtom]]]:
         """Read the source a window at a time, of at most *size* of its rows:
-        how many went into each, and their atoms."""
+        how many went into each, how many are still to come — None where it
+        cannot say — and their atoms."""
         ...
 
 
@@ -513,7 +514,7 @@ class AnnotationGraphSource:
         self.projections = resolve_projections(cfg, smap=smap)
         self._sections = {s.path: s for s in plan_schema(0, "", smap).sections}
 
-    def windows(self, size: int | None) -> Iterator[tuple[int, list[GraphAtom]]]:
+    def windows(self, size: int | None) -> Iterator[tuple[int, int | None, list[GraphAtom]]]:
         """Read the run once, a window of annotations at a time.
 
         Every projection is an arm of one scan (:meth:`AnnotationQuery.scan`),
@@ -543,11 +544,11 @@ class AnnotationGraphSource:
             [proj.array_path for proj, _ in arms], where=where, only=self._mentions(),
             root=root, window=size,
         )
-        for docs, rows in scan:
+        for docs, rows, left in scan:
             atoms: list[GraphAtom] = []
             for arm, ann, ord_, elem in rows:
                 atoms.extend(readers[arm](ann, ord_, elem, docs[ann]))
-            yield len(docs), atoms
+            yield len(docs), left, atoms
 
     def _readable(self, proj: Projection) -> bool:
         """Can this projection yield atoms under the current query? Says why
@@ -1619,7 +1620,7 @@ class PersistentGraphSource:
     infospace_id: int
     order: Literal["id", "weight"] = "id"
 
-    def windows(self, size: int) -> Iterator[tuple[int, list[TripletRow]]]:
+    def windows(self, size: int) -> Iterator[tuple[int, int | None, list[TripletRow]]]:
         last_id: int | None = None
         while True:
             params = {"iid": self.infospace_id, "stream_lim": size}
@@ -1652,7 +1653,7 @@ class PersistentGraphSource:
             if not rows:
                 return
 
-            yield len(rows), [
+            yield len(rows), None, [
                 TripletRow(
                     annotation_id=row.annotation_id,
                     subject_name=row.subject_name or "",
@@ -2314,6 +2315,7 @@ class Growing:
 
         for read in growing:    how many rows are in, after each window —
                                 and once more at the end, ``done``
+            growing.total       of how many, where the source says
             growing.part()      the rows the window added or changed
             growing.graph()     everything read so far
 
@@ -2349,6 +2351,7 @@ class Growing:
         self._fold = Fold(source, top_n_edges=top_n_edges)
         self._touched = Touched()
         self.read, self.done = 0, False
+        self.total: int | None = None
 
     @property
     def capped(self) -> bool:
@@ -2359,9 +2362,10 @@ class Growing:
         )
 
     def __iter__(self) -> Iterator[int]:
-        for rows, atoms in self._source.windows(self._window):
+        for rows, left, atoms in self._source.windows(self._window):
             self._touched = self._fold.absorb(atoms)
             self.read += rows
+            self.total = None if left is None else self.read + left
             yield self.read
             if self.capped:
                 break

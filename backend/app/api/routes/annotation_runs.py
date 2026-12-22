@@ -1400,16 +1400,10 @@ def _graph_meta(fq, gp: "GraphParams", gr, tables: list[dict] | None = None) -> 
     # look like a setting.
     notes: list[str] = []
     try:
-        from app.api.modules.graph.channels import (
-            parse_channels, unresolved_sections,
-        )
-        from app.api.modules.graph.gql import parse as parse_gql
-        from app.api.modules.graph.channels import unwired
+        from app.api.modules.graph.reading import notes as query_notes
         from app.api.modules.graph.stream import cluster_notes, size_notes
-        notes.extend(parse_gql(gp.q or "").notes)
+        notes.extend(query_notes(gp.q))
         notes.extend(size_notes())
-        if gp.q:
-            notes.extend(unwired(parse_channels(gp.q)))
         notes.extend(cluster_notes())
     except Exception:  # noqa: BLE001 — a note is never worth failing a view over
         logger.warning("graph meta: could not read query notes", exc_info=True)

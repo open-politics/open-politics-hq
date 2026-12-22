@@ -364,7 +364,13 @@ Ingestion progress rides the same machinery one level up: `ctx.job_progress(job_
 
 Annotation triplets and persistent graphs share one streaming primitive: `stream_graph(session, iid, source, *, top_n_nodes, top_n_edges, chunk_size)` (`modules/graph/stream.py`), with `AnnotationGraphSource` (LATERAL over `Annotation.value`) and `PersistentGraphSource` (GraphEdge + Entity). Chunked, deduped across chunks, hard-stops at top-N — never materializes the full set in Python. Multi-graph-field schemas tag edges with `source_field_path`; legacy `"triplets"` keys are honored forever.
 
-A run's graph is configured in one place, `graph/reading.py` (`configure(aq, q=…)` → source; `grow` → the graph while it is read, `collect` → read to its end), which both `/view`'s graph phase and the network panel's stream (`routes/network.py`, columns for the GPU via `graph/network.py`) call. `AnnotationGraphSource` reads the run once, all projections together, in windows of **annotations**, newest first (`AnnotationQuery.scan`: next N ids off the index, then the LATERAL over just those, each value decompressed once in a materialised CTE) — paging the exploded rows themselves was quadratic in the run.
+A run's graph is configured in one place, `graph/reading.py` (`split(q)` → the query's two halves; `configure(aq, q=…)` → source; `grow` → the graph while it is read, `collect` → read to its end), which both `/view`'s graph phase and the network panel's stream (`routes/network.py`, columns for the GPU via `graph/network.py`) call. `AnnotationGraphSource` reads the run once, all projections together, in windows of **annotations**, newest first (`AnnotationQuery.scan`: the ids that can answer, found in one statement; then the LATERAL over a window of them, each value decompressed once in a materialised CTE) — paging the exploded rows themselves was quadratic in the run.
+
+**A window is what is read in a beat.** The first is 50 annotations; each next is sized by how long the last took, here and with whoever reads it — at most twice as large. So a narrow question is through a large run in a few windows, and a whole graph comes in steadily on any machine. Each window says how many annotations are still to come, which is what a progress bar counts against (`Growing.total`). The scan asks Postgres for a plan each time: after a few runs it would plan the statement once for all windows, without seeing the window, and read it 50× slower.
+
+**Kept readings** lie on the shelf (`core/shelf.py`: texts in parts on disk, one writer, any number of readers meanwhile and after). The network's parts are kept under `(infospace, run, watermark, basis)`, a question's answer under the run's state, the question, the scope and the merges — so joining late, reloading and asking again are reads, not builds. The shelf is in the container's temp dir: a rebuild empties it.
+
+**Asking a run.** `who: what: where: when: says:` are GQL tokens that compile to `AnnotationQuery` filters on whatever fields a section binds (`gql.Reads`, `gql.asked`) — no section or field name is known to the engine. `graph/acts.py` reads the graph such a query draws back in words (`answer` → `told`, `card`): the acts with date, people by role, place, quote and documents. The network panel lights the same nodes up (`POST …/network/find`), and the chat asks through the MCP operation `ask_run`. What of a query could not be read is a note (`GraphQuery.notes`), never an empty answer passed off as a true one.
 
 Node identity is `_node_id(name, type)` — a global hash. That is load-bearing: the same entity named by a triplet, a nested row's entity leaf, or a top-level roster collapses into **one** node with no reconciliation code. Field-shape recognition comes from `annotation/schema_map.py` (one detector, shared with the frontend), not from local pattern-matching; `stream.py`'s `_SUBJECT_NAME_KEYS` COALESCE ladder survives only as the legacy fallback for schemas with no explicit role bindings.
 
@@ -379,8 +385,8 @@ GraphConfig.projections ──▶ resolve_projections(cfg, formula, smap)
                                      │  (node roles inferred from SchemaMap)
                                      ▼
                     AnnotationGraphSource.windows()
-                      one LATERAL + one tuple cursor PER projection,
-                      run sequentially into ONE shared aggregator
+                      every projection an arm of ONE scan, a window of
+                      whole annotations at a time, into ONE shared aggregator
                                      ▼
                     stream_graph → node_slots + edge_slots → GraphChunk
 ```

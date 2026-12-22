@@ -1631,7 +1631,7 @@ class AnnotationQuery:
         root: Mapping[str, str] | None = None,
         window: int | None = None,
         beat: float = 1.0,
-    ) -> Iterator[tuple[dict[int, tuple[Any, Any, dict[str, Any]]], list[tuple[int, int, int, Any]]]]:
+    ) -> Iterator[tuple[dict[int, tuple[Any, Any, dict[str, Any]]], list[tuple[int, int, int, Any]], int]]:
         """Every element of several array sections, whole — the run read once.
 
         One statement per window of annotations, newest first. Each value is
@@ -1641,6 +1641,7 @@ class AnnotationQuery:
             docs   {annotation id: (asset id, the asset's own time, {name: text})}
             rows   [(section index, annotation id, ordinality, element)]
                    in (annotation DESC, section, ordinality) order
+            left   how many annotations are still to come
 
         **A window is what is read in a beat.** The first is small; each next
         is sized by how long the last one took, here and with whoever reads it,
@@ -1735,7 +1736,7 @@ class AnnotationQuery:
             # Ordered here, on three integers, rather than by Postgres on the
             # elements themselves — a window of them outgrows ``work_mem``.
             rows.sort(key=lambda row: (-row[1], row[0], row[2]))
-            yield docs, rows
+            yield docs, rows, len(ids)
             now = time.monotonic()
             pace = beat / max(now - began, 1e-3)
             began, size = now, max(1, min(window, int(size * min(2, pace))))

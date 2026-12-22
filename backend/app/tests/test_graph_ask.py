@@ -20,7 +20,7 @@ from sqlmodel import Session
 import app.models  # noqa: F401 — every mapper
 from app.api.modules.annotation import overview as ov
 from app.api.modules.annotation.query import AnnotationQuery
-from app.api.modules.graph import acts
+from app.api.modules.graph import acts, gql
 from app.api.modules.graph.models import EntityDecision
 from app.core.config import settings
 from app.core.db import engine
@@ -44,6 +44,7 @@ CONTRACT = {"type": "object", "properties": {"document": {"type": "object", "pro
     "orte": many(entity("Location")),
     "vorgaenge": many({"type": "object", "properties": {
         "art": {"type": "string", "enum": ["treffen", "anruf", "oeffentliche_rede"]},
+        "stand": {"type": "string", "enum": ["geplant", "geschehen"]},
         "absender": many(entity("Person")),
         "gegenueber": many(entity("Person")),
         "ort": entity("Location"),
@@ -65,7 +66,7 @@ def person(name: str) -> dict:
 def act(art: str, by: list[str], to: list[str] = (), at: str | None = None,
         am: str | None = None, wortlaut: str = "") -> dict:
     return {"art": art, "absender": [person(n) for n in by], "gegenueber": [person(n) for n in to],
-            "ort": {"name": at, "type": "Location"} if at else None, "am": am,
+            "ort": {"name": at, "type": "Location"} if at else None, "am": am, "stand": "geschehen",
             "beleg": {"text_spans": [{"text_snippet": wortlaut}]}}
 
 
@@ -202,7 +203,21 @@ def test_an_answer_says_who_in_which_role_where_and_in_which_document(world):
     assert "2026-03-04" in said and f"A1 (asset {world.assets['A1']})" in said
     [row] = acts.card(found)["acts"]
     assert row["who"] == {"absender": ["Angela Merkel"], "gegenueber": ["Barack Obama"]}
+    assert (row["what"], row["says"]) == ("treffen", ["geschehen"])
     assert row["where"] == ["Berlin"] and row["documents"] == [{"asset": world.assets["A1"], "title": "A1"}]
+
+
+def test_what_was_not_understood_is_told_not_passed_off_as_nothing_found(world):
+    """A token the language owns that cannot be read is searched for as a
+    name, and finds nothing — like a true no, unless it says so."""
+    assert gql.parse("who:Obama when:2026 hops:2").notes == []
+    [note] = gql.parse("who:Obama when:20xx").notes
+    assert note.startswith("when:20xx was not understood") and "when:2024..2026-03" in note
+    assert len(gql.parse("ANY(who:Obama, hops:2-orgin) -who:Merkel").notes) == 2
+    found = acts.answer(world.scope(), "who:Obama when:October")
+    assert not found.acts and found.notes == acts.card(found)["notes"] != []
+    assert acts.told(found).splitlines()[1].startswith("Not understood: when:October")
+    assert acts.answer(world.scope(), "who:Obama").notes == []
 
 
 def test_where_little_is_found_it_says_what_there_is_of_the_name(world):
@@ -242,10 +257,13 @@ def test_windows_follow_the_pace_and_open_only_what_can_answer(world, monkeypatc
 
     def sizes(**how) -> list[int]:
         aq = AnnotationQuery(world.db, world.iid).runs([world.run])
-        read = [list(docs) for docs, _ in aq.scan(["document.vorgaenge"], **how)]
+        pages = list(aq.scan(["document.vorgaenge"], **how))
+        read = [list(docs) for docs, _, _ in pages]
         flat = [a for page in read for a in page]
-        assert len(flat) == len(set(flat)) == how.pop("total", 64)
+        assert len(flat) == len(set(flat)) == 64
         assert all(min(a) > max(b) for a, b in zip(read, read[1:]))
+        # Each says how many are still to come.
+        assert [left for _, _, left in pages] == [64 - sum(map(len, read[:k + 1])) for k in range(len(read))]
         return [len(page) for page in read]
 
     assert sizes(beat=3600) == [4, 8, 16, 32, 4]        # all the time in the world: twice as many each
@@ -254,8 +272,9 @@ def test_windows_follow_the_pace_and_open_only_what_can_answer(world, monkeypatc
 
     aq = AnnotationQuery(world.db, world.iid).runs([world.run])
     merkel = FilterSet(conditions=[FieldCondition(path="$", operator="names", value=["Merkel"])])
-    opened = {world.names[a] for docs, _ in aq.scan(["document.vorgaenge"], only=[merkel]) for a in docs}
-    assert opened == {"A4", "A3", "A1"}
+    pages = list(aq.scan(["document.vorgaenge"], only=[merkel]))
+    assert {world.names[a] for docs, _, _ in pages for a in docs} == {"A4", "A3", "A1"}
+    assert pages[-1][2] == 0                            # of those that can answer, not of the run
 
 
 def test_conditions_join_by_or_where_they_say_so(world):
@@ -265,7 +284,7 @@ def test_conditions_join_by_or_where_they_say_so(world):
             FieldCondition(path="document.vorgaenge[*].art", operator="eq", value="treffen"),
         ])
         aq = AnnotationQuery(world.db, world.iid).runs([world.run]).filter(either)
-        return sum(len(rows) for _, rows in aq.scan(["document.vorgaenge"]))
+        return sum(len(rows) for _, rows, _ in aq.scan(["document.vorgaenge"]))
 
     assert rows("or") == 3 and rows("and") == 0
 
@@ -283,20 +302,35 @@ def committed(infospace_factory, user_id):
     return w
 
 
+def _stream(client, headers, w, q: str | None = None) -> list[dict]:
+    """The events of the run's network."""
+    with client.stream("POST", f"{settings.API_V1_STR}/infospaces/{w.iid}/runs/{w.run}/network",
+                       headers=headers, json={"follow": False, "q": q}) as r:
+        return [json.loads(line[6:]) for line in r.iter_lines() if line.startswith("data: ")]
+
+
 def _network(client, headers, w) -> dict[str, str]:
     """The run's whole network: node → its name."""
-    with client.stream("POST", f"{settings.API_V1_STR}/infospaces/{w.iid}/runs/{w.run}/network",
-                       headers=headers, json={"follow": False}) as r:
-        events = [json.loads(line[6:]) for line in r.iter_lines() if line.startswith("data: ")]
-    nodes = [e["nodes"] for e in events if "nodes" in e]
+    nodes = [e["nodes"] for e in _stream(client, headers, w) if "nodes" in e]
     return {i: n for part in nodes for i, n in zip(part["id"], part["name"])}
+
+
+def test_a_narrowed_network_counts_against_what_it_reads(client, headers, committed):
+    """How far it is, of the annotations that can answer — and what of the
+    query was not understood, before anything is read."""
+    frame, *parts = _stream(client, headers, committed, "who:Merkel")
+    assert frame["totals"]["annotations"] == 4 and frame["notes"] == []
+    assert [(e["meta"]["read"], e["meta"]["of"]) for e in parts if "meta" in e][-1] == (3, 3)
+    frame, *_ = _stream(client, headers, committed, "who:Merkel when:20xx")
+    assert len(frame["notes"]) == 1 and "when:20xx" in frame["notes"][0]
 
 
 def test_what_a_question_finds_are_nodes_of_the_network(client, headers, committed, monkeypatch):
     w, url = committed, f"{settings.API_V1_STR}/infospaces/{committed.iid}/runs/{committed.run}/network/find"
     whole = _network(client, headers, w)
     found = client.post(url, headers=headers, json={"q": "who:Obama who:Merkel"}).json()
-    assert not found["capped"]
+    assert not found["capped"] and found["notes"] == []
+    assert client.post(url, headers=headers, json={"q": "who:Obama when:soon"}).json()["notes"]
     assert {whole[i] for i in found["nodes"]} >= {"Angela Merkel", "Barack Obama", "Berlin"}
     # Read once: asked again, it is what was kept.
     monkeypatch.setattr(acts, "answer", lambda *a: pytest.fail("read twice"))
@@ -330,4 +364,4 @@ def test_the_chat_is_told_the_words_a_run_sorts_its_rows_in():
     from app.api.modules.conversational_intelligence.services.conversation_service import _categories
 
     run = types.SimpleNamespace(target_schemas=[types.SimpleNamespace(output_contract=CONTRACT)])
-    assert _categories(run) == "art: treffen, anruf, oeffentliche_rede"
+    assert _categories(run) == "art: treffen, anruf, oeffentliche_rede; stand: geplant, geschehen"

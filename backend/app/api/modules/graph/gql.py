@@ -611,6 +611,7 @@ def parse(raw: str | None) -> GraphQuery:
     for body in any_bodies:
         for part in _split_commas_at_depth_zero(body):
             sub = parse(part)
+            q.notes.extend(sub.notes)
             if sub.has_post or sub.has_row_scope:
                 q.alternatives.append(sub)
     if not raw.strip():
@@ -628,8 +629,10 @@ def parse(raw: str | None) -> GraphQuery:
                 # `hops:2-orgin`. Now that `:` is a row-condition operator it
                 # would otherwise be reinterpreted as a filter on a field
                 # called `hops`, which is a second silent misreading of an
-                # already-wrong token. Falls to free text so it stays visible.
+                # already-wrong token. Falls to free text so it stays visible,
+                # and is told: as free text it finds nothing, like a true no.
                 text_parts.append(_strip_quotes(token))
+                q.notes.append(_refused(token, prefix))
                 continue
             # Unknown prefix — falls through to the comparison rule, where
             # `foo:bar` becomes a row condition. That is the point: an
@@ -692,6 +695,13 @@ RESERVED_PREFIXES: frozenset[str] = frozenset({
     "type", "predicate", "pred", "field", "role", "kind", "serves",
     "after", "before", "from", "hops", "near",
 })
+
+
+def _refused(token: str, prefix: str) -> str:
+    """A reserved token that could not be read, with how it is written."""
+    doc = next((t for t in TOKENS if t.prefix == f"{prefix}:"), None)
+    how = f" — {doc.hint} As in {doc.example}" if doc and doc.example else ""
+    return f"{token} was not understood, and is read as a name{how}"
 
 
 _DATE_RE = re.compile(r"^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$")

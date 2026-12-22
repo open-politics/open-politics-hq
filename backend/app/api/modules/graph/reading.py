@@ -6,6 +6,7 @@ hand this module an :class:`AnnotationQuery` that already says *which rows*,
 and get back the same graph for the same query string — so the two can never
 disagree about what the run's graph *is*.
 
+    split(q)             →  (channels, parsed)  one string, its two halves
     configure(aq, q=…)   →  (source, parsed)   the one place a graph is set up
     grow(aq, source, parsed)     →  Growing   the graph while it is read
     collect(aq, source, parsed)  →  GraphResultData   read to its end
@@ -34,7 +35,28 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["configure", "grow", "collect"]
+__all__ = ["split", "notes", "configure", "grow", "collect"]
+
+
+def split(q: str | None) -> tuple[Any, Any]:
+    """``(channels, parsed_gql)``: the UPPERCASE bindings, and the rest as the
+    filter it is. Without the split a binding fell through gql as free text: a
+    substring match on node names that returns a plausible handful of nodes
+    and no error."""
+    from app.api.modules.graph import gql as gql_mod
+    from app.api.modules.graph.channels import parse_channels
+
+    chans = parse_channels(q or "")
+    return chans, gql_mod.parse(chans.rest)
+
+
+def notes(q: str | None) -> list[str]:
+    """What of *q* could not be done as written — for the reader, beside
+    whatever it then shows."""
+    from app.api.modules.graph.channels import unwired
+
+    chans, parsed = split(q)
+    return [*parsed.notes, *unwired(chans)]
 
 
 def configure(
@@ -62,8 +84,7 @@ def configure(
     for a graph of nothing.
     """
     from app.api.modules.annotation.panel_config import derive_doc_anchors, derive_projections
-    from app.api.modules.graph import gql as gql_mod
-    from app.api.modules.graph.channels import parse_channels, resolve_sections
+    from app.api.modules.graph.channels import resolve_sections
     from app.api.modules.graph.stream import AnnotationGraphSource
 
     configured = bool(projections) or bool(triplet_field)
@@ -79,11 +100,7 @@ def configure(
             "or triplet field was given to graph instead"
         )
 
-    # One string, two halves — see the module docstring. Without the split an
-    # UPPERCASE binding fell through gql as FREE TEXT: a substring match on
-    # node names that returns a plausible handful of nodes and no error.
-    chans = parse_channels(q or "")
-    parsed = gql_mod.parse(chans.rest)
+    chans, parsed = split(q)
     parsed.known = [aq.known_as(group) for group in parsed.seeds]
 
     # An unconfigured graph gets the document rung derived too. An explicit

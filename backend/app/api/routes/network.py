@@ -52,7 +52,7 @@ from app.api.modules.annotation import live
 from app.api.modules.annotation import overview as ov
 from app.api.modules.graph import acts
 from app.api.modules.graph import network as net
-from app.api.modules.graph.reading import configure, grow
+from app.api.modules.graph.reading import configure, grow, notes
 from app.api.modules.identity_infospace_user.access import Access, Requires
 from app.api.routes.overview import OverviewAsset
 from app.core import collector
@@ -103,6 +103,7 @@ class _Run:
         with Session(engine) as session:
             scope = self._scope(session)
             out = ov.frame(scope)
+            out["notes"] = notes(self.body.q)
             out["basis"] = hashlib.sha1(json.dumps({
                 "b": self.body.model_dump(mode="json", exclude={"follow"}),
                 "aliases": [m.model_dump(mode="json") for m in scope.merge_maps],
@@ -133,6 +134,7 @@ class _Run:
                     kind = "building"
                 event["meta"] = {
                     "read": read,
+                    "of": growing.total,
                     "capped": growing.capped,
                     "ms": int((time.monotonic() - started) * 1000),
                 }
@@ -321,6 +323,7 @@ class FindRequest(BaseModel):
 class NodesFound(BaseModel):
     nodes: list[str] = Field(description="Ids, as the network names them.")
     capped: bool = Field(description="There are more: only the newest documents were read.")
+    notes: list[str] = Field(default_factory=list, description="What of the query was not understood.")
 
 
 @router.post("/{run_id}/network/find", response_model=NodesFound)

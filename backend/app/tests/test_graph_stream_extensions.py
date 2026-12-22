@@ -455,7 +455,7 @@ class _StubSource:
 
     def windows(self, size):
         for w in self._windows:
-            yield len(w), w
+            yield len(w), None, w
 
 
 def _occurrence_atoms():

@@ -81,6 +81,8 @@ class Answer:
     around: Answer | None = None
     """The same names in anything at all, where the question itself finds
     little."""
+    notes: list[str] = field(default_factory=list)
+    """What of the question was not understood."""
 
 
 def question(
@@ -125,8 +127,8 @@ def _read(scope: ov.RunScope, q: str) -> tuple[GraphResultData, GraphQuery, bool
 
 def asked(scope: ov.RunScope, q: str) -> dict[str, Any]:
     """An answer as it is passed on: ``nodes`` to light up, whether it was
-    ``capped``, ``told`` in words, and its ``card``. Read once for the state a
-    run is in."""
+    ``capped``, ``notes`` on what was not understood, ``told`` in words, and
+    its ``card``. Read once for the state a run is in."""
     key = (scope.infospace_id, scope.run_id, ov.frame(scope)["watermark"], q, repr(scope.package_scope),
            [m.model_dump(mode="json") for m in scope.merge_maps],
            sorted(merged(scope.session, [scope.run_id]).items()))
@@ -134,7 +136,7 @@ def asked(scope: ov.RunScope, q: str) -> dict[str, Any]:
         if (record := kept.next()) is not None:
             return json.loads(record)
     a = answer(scope, q)
-    out = {"nodes": a.nodes, "capped": a.capped, "told": told(a), "card": card(a)}
+    out = {"nodes": a.nodes, "capped": a.capped, "notes": a.notes, "told": told(a), "card": card(a)}
     with _SHELF.write(key) as add:
         add(json.dumps(out, default=str))
     return out
@@ -153,6 +155,7 @@ def answer(scope: ov.RunScope, q: str) -> Answer:
         company=_company(graph, named), links=_links(graph, named),
         spread=_spread(acts), between=_between(graph, named, parsed.seeds), capped=capped,
         documents=_documents(scope, {a for act in acts for a in act.annotations}),
+        notes=list(parsed.notes),
     )
     if len(acts) < FEW and parsed.who and (parsed.what or parsed.where or parsed.when or parsed.says):
         out.around = answer(scope, question(["|".join(names) for names in parsed.who]))
@@ -269,6 +272,7 @@ def told(a: Answer, limit: int = 30) -> str:
         f"{len(a.acts)} acts in {len(documents)} documents answer {a.q}"
         + (f"; the latest {limit}:" if len(a.acts) > limit else ":" if a.acts else ".")
     ]
+    lines += [f"Not understood: {note}" for note in a.notes]
     if a.capped:
         lines.append("There is more: only the newest documents were read. Narrow it by name, year, place or kind.")
     for k, act in enumerate(a.acts[:limit], 1):
@@ -300,13 +304,16 @@ def told(a: Answer, limit: int = 30) -> str:
 
 
 def card(a: Answer, limit: int = 30) -> dict[str, Any]:
-    """An answer for the reader's eye: the acts as rows, each with the
-    documents it opens."""
+    """An answer for the reader's eye: the acts as rows, each with what the
+    schema has it say of itself — planned, alleged — and the documents it
+    opens."""
+    stated = [key for key in a.spread if key not in ("type", "year")]
     return {
-        "total": len(a.acts), "capped": a.capped,
+        "total": len(a.acts), "capped": a.capped, "notes": a.notes,
         "documents": len({asset for asset, _ in a.documents.values()}),
         "acts": [{
             "day": _day(act) if act.start else None, "what": act.what, "name": act.name,
+            "says": [v for key in stated if (v := act.says.get(key)) and v not in (act.what, act.start)][:3],
             "who": {role: some for role, names in act.who.items() if (some := [n for n in names if n not in act.where])},
             "where": act.where[:3], "quote": act.quote,
             "documents": [{"asset": asset, "title": title} for asset, title in dict.fromkeys(

@@ -210,7 +210,7 @@ def test_a_node_that_turns_out_to_be_an_occurrence_changes_its_links(world):
                      predicate="payer", object_name="Ann", object_type="Person", object_role="payer")
     own = NodeRow(annotation_id=world.anns["A2"], name="TX-1", type="Payment",
                   facts=Facts(occurrence=True, label="EUR 4m"))
-    source = types.SimpleNamespace(windows=lambda size: iter([(1, [pay]), (1, [own])]))
+    source = types.SimpleNamespace(windows=lambda size: iter([(1, None, [pay]), (1, None, [own])]))
     growing = Growing(world.db, world.scope.infospace_id, source)
     parts = _parts(world.db, growing)
     assert parts[1]["edges"]["again"] == [0]
