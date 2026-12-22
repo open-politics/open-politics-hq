@@ -23,6 +23,8 @@
  *   ≈          any words, by meaning: the nodes closest to them. Its chip
  *              says how far it reaches and what it reads — the nodes' own
  *              names, their documents, or both
+ *   ?          a question to the run (`?who:Obama where:Berlin`): its acts
+ *              and everyone in them, as the chat asks it
  *   the dot    on a graded term, how much it counts: not at all, as it
  *              reads, decisively
  *   ⬚ inside   a room's own term: what is drawn inside it (or ≠, outside)

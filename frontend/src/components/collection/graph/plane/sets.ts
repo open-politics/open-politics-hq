@@ -17,9 +17,10 @@
  *           some nodes, by their documents    ≈ like 74 nodes
  *   region  what is drawn inside the set's    ⬚ inside
  *           own room (`rooms.ts`)
- *   query   what a question finds in the run  ? who:Obama where:Berlin
+ *   query   what a question finds in the run  ?who:Obama where:Berlin
  *           (GQL, `lib/query`) — its acts
- *           and everyone in them
+ *           and everyone in them; typed, or
+ *           asked from the chat
  *
  * and an operator, one keystroke each:
  *
@@ -51,8 +52,8 @@
  * query terms are the one thing the network does not carry — the documents'
  * annotations, the embeddings — and arrive from outside: as asset ids
  * (`SetWorld.valueAssets`), graded as a field (`SetWorld.weights`), or as the
- * nodes a question found (`SetWorld.found`). So
- * does where things are drawn, for a room's inside (`SetWorld.inside`).
+ * nodes a question found (`SetWorld.found`). So does where things are drawn,
+ * for a room's inside (`SetWorld.inside`).
  */
 import type { AnchorSpace, Place } from './anchoring';
 import { absent, and, butNot, spread, strength as raise, type Field } from './fields';

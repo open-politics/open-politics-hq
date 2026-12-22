@@ -63,8 +63,9 @@ export interface NetworkWire {
   /** Each annotation's asset, and that asset's own timestamp (epoch s). */
   assets: { annotation: number[]; asset: number[]; time: (number | null)[] };
   dropped_edges: number;
-  /** `read`: how many of the run's annotations are in, newest first. */
-  meta: { read: number; ms: number; capped: boolean };
+  /** `read`: how many of the run's annotations are in, newest first; `of`:
+   *  of how many, once the reading can say. */
+  meta: { read: number; of?: number | null; ms: number; capped: boolean };
 }
 
 export type NodeKind = 'entity' | 'occurrence';

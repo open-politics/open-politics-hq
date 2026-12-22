@@ -106,6 +106,23 @@ describe('the builder dialect', () => {
     expect(read('~e = mc2', catalog).map((c) => c.target.kind)).toEqual(['about']);
   });
 
+  test('a question to the run is the rest of the line, in the queries’ own words', () => {
+    const asked = (q: string, op: Term['op'] = '='): Term => ({ kind: 'query', op, values: [q] });
+    expect(terms('?who:Obama where:Berlin')).toEqual([asked('who:Obama where:Berlin')]);
+    // Its first key says as much.
+    expect(terms('who:"Angela Merkel" when:2024..2026-03')).toEqual([asked('who:"Angela Merkel" when:2024..2026-03')]);
+    expect(terms('type:Person -?from:"Ann" from:"Bob" hops:1')).toEqual([
+      { kind: 'type', op: '=', values: ['Person'] }, asked('from:"Ann" from:"Bob" hops:1', '!'),
+    ]);
+    // A key still without its value is not asked yet; nor is one in a phrase.
+    expect(terms('who:Obama where:')).toEqual([undefined]);
+    expect(read('says who = me', catalog).map((c) => c.target.kind)).toEqual(['words']);
+    // What the run or the builder calls by that word keeps it.
+    expect(terms('where:Berlin')[0]?.kind).toBe('place');
+    const own = { ...catalog, fields: [...fields, field('document.when', 'When')] };
+    expect(resolve(read('when:2026', own)[0], own)?.term).toMatchObject({ kind: 'value', field: 'document.when' });
+  });
+
   test('commas are alternatives, outside quotes', () => {
     expect(alternatives('a, "b, c" ,d')).toEqual(['a', 'b, c', 'd']);
   });
@@ -120,6 +137,7 @@ describe('the builder dialect', () => {
       { kind: 'entity', op: '~', values: ['trump'] },
       { kind: 'group', op: '=', values: ['g1'] },
       { kind: 'name', op: '~', values: ['tru'] },
+      { kind: 'query', op: '!', values: ['who:"Donald Trump" what:meeting'] },
     ];
     for (const t of cases) expect(terms(spell(t, nameOf, fields)!)).toEqual([t]);
     expect(spell({ kind: 'region', op: '=', values: [] }, nameOf, fields)).toBeUndefined();
@@ -153,6 +171,14 @@ describe('offers for a typed line', () => {
     expect(out.slice(0, 2).map((s) => s.kind === 'term' && s.node)).toEqual([3, 2]);
     expect(out.filter((s) => s.kind === 'term' && s.pinned).map((s) => s.kind === 'term' && s.term.kind)).toEqual(['name', 'about']);
     expect(suggest('ty', catalog).some((s) => s.kind === 'text' && s.text === 'type:')).toBe(true);
+  });
+
+  test('a question is completed by its own keys', () => {
+    const out = suggest('type:Person ?who:Ann wh', catalog);
+    expect(out[0]).toMatchObject({ typed: true, term: { kind: 'query', values: ['who:Ann wh'] }, also: [{ kind: 'type' }] });
+    expect(out.slice(1).map((s) => s.kind === 'text' && s.text)).toEqual(['?who:Ann who:', '?who:Ann what:', '?who:Ann where:', '?who:Ann when:']);
+    expect(suggest('who:Ann ', catalog).filter((s) => s.kind === 'text')).toHaveLength(5);
+    expect(suggest('who:Ann', catalog).filter((s) => s.kind === 'text')).toHaveLength(0);
   });
 
   test('a key that names nothing offers what it might have meant', () => {

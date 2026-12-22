@@ -11,13 +11,15 @@
  *
  * Typed in the dialect (`dialect.ts`: `type:Person location = Ga`), the line
  * as typed comes first, and the last clause's completions after it — each
- * carrying the line's other clauses, so one pick takes the whole line.
+ * carrying the line's other clauses, so one pick takes the whole line. A
+ * question (`?who:Obama wh`) is completed by its own keys.
  *
  * Pure, over a `Catalog` the panel assembles once per network.
  */
 import type { AnnotationSchemaRead } from '@/client';
 import { flattenFieldPaths, walkOutputContract, type FieldShape } from '@/lib/annotations/fieldPaths';
 import { REACH, fieldLabel, findNodes, fold, reachRange, type Cmp, type Network, type Term, type TermOp } from '@/components/collection/graph/plane';
+import { GQL_ASK } from '@/lib/query/graph_query_language';
 import { alternatives, listOf, read, resolve, type Clause } from './dialect';
 
 /** An annotation field a value term can read. */
@@ -233,6 +235,15 @@ function completions(c: Clause, catalog: Catalog, values: readonly Value[]): Sug
       }
       if (!out.length) out.push({ kind: 'text', text: '', label: `“${t.key}” is not a field or a kind here`, hint: 'type:  place:  name:  group:  set:  or a field' });
       return out;
+    }
+    case 'ask': {
+      // The question's keys, while the word being typed could become one.
+      const word = /(^|\s)(\p{L}*)$/u.exec(c.value);
+      if (!word) return [];
+      const before = c.value.slice(0, c.value.length - word[2].length);
+      return GQL_ASK.filter((k) => k.prefix.startsWith(fold(word[2]))).map((k) => ({
+        kind: 'text' as const, text: `${c.op === '!' ? '-' : ''}?${before}${k.prefix}`, label: `${k.prefix} …`, hint: k.hint,
+      }));
     }
     case 'about':
       return [];

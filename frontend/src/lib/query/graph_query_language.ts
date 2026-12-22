@@ -302,6 +302,9 @@ const PREFIX_PILL: Record<string, { type: GraphPillType; label: string; tier: 1 
   near: { type: 'near', label: 'Near', tier: 2 },
 };
 
+/** The keys a question is asked in — `who:` … `says:` — and what each reads. */
+export const GQL_ASK = GQL_PREFIXES.filter((p) => PREFIX_PILL[p.prefix.slice(0, -1)]?.type === 'ask');
+
 /** Parse a GQL string into display pills. */
 export function parseGraphQueryToPills(query: string): GraphQueryPill[] {
   if (!query?.trim()) return [];

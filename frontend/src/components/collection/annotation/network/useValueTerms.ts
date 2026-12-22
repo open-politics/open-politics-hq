@@ -47,7 +47,7 @@ export function useValueTerms({
 }) {
   const [found, setFound] = useState<ReadonlyMap<string, ReadonlySet<number>>>(new Map());
   const [weighed, setWeighed] = useState<ReadonlyMap<string, Weights>>(new Map());
-  const [nodes, setNodes] = useState<ReadonlyMap<string, readonly string[]>>(new Map());
+  const [nodes, setNodes] = useState<ReadonlyMap<string, { ids: readonly string[]; notes: readonly string[] }>>(new Map());
   const [error, setError] = useState<string | null>(null);
   const asking = useRef(new Set<string>());
   // Answers to an earlier network are dropped on arrival.
@@ -88,7 +88,9 @@ export function useValueTerms({
           if (gen !== generation.current) return;
           answered.current.add(key);
           asking.current.delete(key);
-          setNodes((m) => new Map(m).set(key, answers.flatMap((r) => r.nodes)));
+          setNodes((m) => new Map(m).set(key, {
+            ids: answers.flatMap((r) => r.nodes), notes: answers.flatMap((r) => r.notes ?? []),
+          }));
           setError(null);
         }).catch((err: any) => {
           if (gen !== generation.current) return;
@@ -140,6 +142,8 @@ export function useValueTerms({
    *  they load. */
   const weights = useCallback((t: Term) => weighed.get(valueKey(t)), [weighed]);
   /** The ids of the nodes a question found; undefined while it is asked. */
-  const answers = useCallback((t: Term) => nodes.get(valueKey(t)), [nodes]);
-  return { lookup, weights, answers, error };
+  const answers = useCallback((t: Term) => nodes.get(valueKey(t))?.ids, [nodes]);
+  /** What of the questions asked now was not understood. */
+  const notes = [...new Set(wanted.flatMap((t) => nodes.get(valueKey(t))?.notes ?? []))];
+  return { lookup, weights, answers, notes, error };
 }

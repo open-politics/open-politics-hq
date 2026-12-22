@@ -10,7 +10,7 @@
  * - adds the parts up (`plane/network.Growing`) and shows the graph while it
  *   grows: the first part at once, then whenever a quarter more of the run is
  *   in, as far as drawing leaves time for the rest of the page;
- * - says how far it is, in results read;
+ * - says how far it is, in results read of those the query reads at all;
  * - never goes back: a whole graph stays until the next one is whole, a
  *   growing one until there is more of it, an earlier query's (`stale`) until
  *   there is something of the new one;
@@ -43,6 +43,8 @@ export interface NetworkFrame {
   watermark: number;
   /** What else the graph follows from: the query, the aliases, the grant. */
   basis: string;
+  /** What of the query was not understood. */
+  notes?: string[];
 }
 
 /** A graph on its way: how many of the run's results are in, of how many, and
@@ -166,10 +168,11 @@ export function useNetwork({
         tell = undefined;
         setProgress({ ...reach, read: Math.max(reach.read, furthest) });
       };
-      /** Of many parts at once, only the last is told. */
-      const reached = (read: number, ms: number) => {
+      /** Of many parts at once, only the last is told. A narrowed graph reads
+       *  fewer results than the run has: the reading says how many. */
+      const reached = ({ read, of, ms }: { read: number; of?: number | null; ms: number }) => {
         if (read > furthest) { furthest = read; attempt = 0; }
-        const total = coming?.totals.annotations ?? 0;
+        const total = of ?? coming?.totals.annotations ?? 0;
         reach = { read, total, left: pace.left(read, total, ms) };
         tell ??= setTimeout(say, 100);
       };
@@ -191,15 +194,15 @@ export function useNetwork({
                 growing = new Growing();
                 pace = new Pace();
                 setFrame(data);
-                reached(0, 0);
+                reached({ read: 0, ms: 0 });
                 break;
               case 'part':
                 growing.add(data);
-                reached(data.meta.read, data.meta.ms);
+                reached(data.meta);
                 grown();
                 break;
               case 'building':
-                reached(data.meta.read, data.meta.ms);
+                reached(data.meta);
                 break;
               case 'ready': {
                 end = 'said all';

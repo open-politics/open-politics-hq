@@ -11,6 +11,9 @@
  *                          or set with what links to it
  *   severity > 7           a field's number, compared (> >= < <=)
  *   ~ceasefire talks       by meaning (≈)
+ *   ?who:Obama where:Berlin   a question to the run, in the queries' own words
+ *                          (GQL) — to the end of the line. `who:` `what:`
+ *                          `when:` `says:` start one without the `?`
  *   "Donald Trump"         a name, exactly — its node when it has one
  *   type:Person,Org        a comma: either
  *
@@ -24,6 +27,7 @@
 import {
   REACH, fieldLabel, fold, reachRange, type Cmp, type Network, type Term, type TermKind, type TermOp,
 } from '@/components/collection/graph/plane';
+import { GQL_ASK } from '@/lib/query/graph_query_language';
 import type { Catalog, FieldOption } from './suggest';
 
 /** The kinds a key names. */
@@ -34,11 +38,15 @@ const KINDS: Record<string, KindKey> = {
 };
 /** Words for a place, when no field of the run is called that. */
 const PLACE_WORDS = new Set(['location', 'where', 'geo']);
+/** Keys a question starts with, when they name nothing else here. */
+const ASK_WORDS = new Set(GQL_ASK.map((k) => k.prefix.slice(0, -1)));
 
 export type Target =
   | { kind: KindKey }
   | { kind: 'value'; field: FieldOption }
   | { kind: 'about' }
+  /** A question to the run: the rest of the line, as the queries read it. */
+  | { kind: 'ask' }
   /** A key that names nothing — `locaton:`. */
   | { kind: 'unknown'; key: string }
   /** Words before any key. */
@@ -72,6 +80,7 @@ export function targetOf(key: string, catalog: Catalog): Target {
   const field = catalog.fields.find((f) => [f.label, fieldLabel(f.path), f.path].some((s) => squash(s) === k));
   if (field) return { kind: 'value', field };
   if (PLACE_WORDS.has(k)) return { kind: 'place' };
+  if (ASK_WORDS.has(k)) return { kind: 'ask' };
   return { kind: 'unknown', key };
 }
 
@@ -84,9 +93,9 @@ export function keyOf(field: FieldOption, fields: readonly FieldOption[]): strin
 }
 
 // A clause starts at the line's start or after a space: `-`/`!` for not,
-// then `~`, or a key and its operator. `[:=]` may lead a comparison
+// then `~`, `?`, or a key and its operator. `[:=]` may lead a comparison
 // (`severity: >3`).
-const HEAD = /(^|\s)([-!]?)(?:(~)|([\p{L}\p{N}_.[\]*]+?)\s*((?:[:=]\s*)?[<>]=?|!=|==|:|=))/gu;
+const HEAD = /(^|\s)([-!]?)(?:(~)|(\?)|([\p{L}\p{N}_.[\]*]+?)\s*((?:[:=]\s*)?[<>]=?|!=|==|:|=))/gu;
 
 /** The line, read into clauses. */
 export function read(line: string, catalog: Catalog): Clause[] {
@@ -101,12 +110,17 @@ export function read(line: string, catalog: Catalog): Clause[] {
     if (inQuotes(start)) continue;
     const neg = !!m[2];
     if (m[3]) { heads.push({ start, end: m.index! + m[0].length, target: { kind: 'about' }, neg, op: '~' }); continue; }
-    const key = m[4];
+    // A question is the rest of the line: its own keys start nothing here.
+    if (m[4]) { heads.push({ start, end: m.index! + m[0].length, target: { kind: 'ask' }, neg, op: '' }); break; }
+    const key = m[5];
     const target = targetOf(key, catalog);
-    // A word that names nothing starts a clause only as `word:` — else it is
-    // part of a value (`10:30`, `a = b` in a phrase).
-    if (target.kind === 'unknown' && !(m[5] === ':' && /^\p{L}/u.test(key) && line[start + m[2].length + key.length] === ':')) continue;
-    heads.push({ start, end: m.index! + m[0].length, target, neg, op: m[5].replace(/\s+/g, '') });
+    // A word that names nothing, or a question's, starts a clause only as
+    // `word:` — else it is part of a value (`10:30`, `a = b` in a phrase).
+    const colon = m[6] === ':' && /^\p{L}/u.test(key) && line[start + m[2].length + key.length] === ':';
+    if ((target.kind === 'unknown' || target.kind === 'ask') && !colon) continue;
+    // Its key is the first word of the question.
+    if (target.kind === 'ask') { heads.push({ start, end: start + m[2].length, target, neg, op: '' }); break; }
+    heads.push({ start, end: m.index! + m[0].length, target, neg, op: m[6].replace(/\s+/g, '') });
   }
 
   const clauses: Clause[] = [];
@@ -120,6 +134,8 @@ export function read(line: string, catalog: Catalog): Clause[] {
 }
 
 function clause(target: Target, neg: boolean, written: string, raw: string, at: number): Clause {
+  // A question is kept as written; the space after it says a word is over.
+  if (target.kind === 'ask') return { target, op: neg ? '!' : '=', value: raw.trimStart(), quoted: false, at };
   let value = raw.trim();
   const loose = value.endsWith('*');
   if (loose) value = value.slice(0, -1).trimEnd();
@@ -195,6 +211,15 @@ export function resolve(c: Clause, catalog: Catalog): Reading | undefined {
       label: `${c.op === '!' ? '≠≈' : '≈'} ${phrase} — by meaning`,
     };
   }
+  if (t.kind === 'ask') {
+    const q = c.value.trim();
+    // A key still waiting for its value is not asked yet.
+    if (q.endsWith(':')) return undefined;
+    return {
+      term: { kind: 'query', op: c.op === '!' ? '!' : '=', values: [q] },
+      label: `${c.op === '!' ? 'Not what the run answers' : 'Ask the run'} — ${q}`,
+    };
+  }
   if (t.kind === 'unknown') return undefined;
   const values = alternatives(c.value);
   if (!values.length) return undefined;
@@ -256,12 +281,14 @@ export function resolve(c: Clause, catalog: Catalog): Reading | undefined {
 const word = (v: string) => (/[",:=<>~*]|^\s|\s$/.test(v) || !v ? `"${v.replace(/"/g, '')}"` : v);
 
 /** A term written back in the dialect — undefined for what cannot be typed
- *  (a room's inside, a held snapshot, a score, a question to the run). */
+ *  (a room's inside, a held snapshot, a score). */
 export function spell(
   term: Term, nameOf: (kind: TermKind, value: string) => string, fields: readonly FieldOption[],
 ): string | undefined {
-  if (term.kind === 'region' || term.kind === 'query' || term.like?.length || term.measure) return undefined;
+  if (term.kind === 'region' || term.like?.length || term.measure) return undefined;
   const not = term.op === '!' ? '-' : '';
+  // A question runs to the end of its line: one, and not loosely.
+  if (term.kind === 'query') return term.values.length === 1 && term.op !== '~' ? `${not}?${term.values[0]}` : undefined;
   const loose = term.op === '~' ? '*' : '';
   if (term.kind === 'about') return term.values.length === 1 ? `${not}~${term.values[0]}` : undefined;
   if (term.kind === 'entity') {

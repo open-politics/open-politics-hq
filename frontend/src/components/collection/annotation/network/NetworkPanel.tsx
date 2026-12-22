@@ -1198,6 +1198,11 @@ export function NetworkPanel({
       if (how.shift) { if (base.kind[pick.node] === 0) toggleMark(base.id[pick.node]); return; }
       if (!activeSet) { goToBase(pick.node); return; }
     }
+    // A question typed is asked as the chat asks it: kept, and looked at.
+    if (!activeSet && !pick.also?.length && pick.term.kind === 'query' && pick.term.op === '=') {
+      ask(pick.term.values[0]);
+      return;
+    }
     gather([...(pick.also ?? []), pick.term], how.apart);
   };
   // What a meaning's answer stands on, for its chip: how much of the network
@@ -1791,6 +1796,9 @@ export function NetworkPanel({
           {draft !== (config.q ?? '') && (
             <p className={cn(HUD_PROSE, 'px-1 text-hud-dimmer')}>Enter to apply · Esc to discard</p>
           )}
+          {stream.frame?.notes?.map((note) => (
+            <p key={note} className={cn(HUD_PROSE, 'px-1 text-amber-600 dark:text-amber-400')}>{note}</p>
+          ))}
           <SetBuilder
             active={activeSet}
             hue={activeSet ? hueOf(activeSet.id) : undefined}
@@ -1805,6 +1813,9 @@ export function NetworkPanel({
             disabled={!base}
           />
           {valueTerms.error && <p className={cn(HUD_PROSE, 'px-1 text-rose-600 dark:text-rose-400')}>{valueTerms.error}</p>}
+          {valueTerms.notes.map((note) => (
+            <p key={note} className={cn(HUD_PROSE, 'px-1 text-amber-600 dark:text-amber-400')}>{note}</p>
+          ))}
         </div>
 
         {sets.length > 0 && (
