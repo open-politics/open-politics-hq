@@ -2868,6 +2868,10 @@ export type NodesFound = {
      * There are more: only the newest documents were read.
      */
     capped: boolean;
+    /**
+     * What of the query was not understood.
+     */
+    notes?: Array<(string)>;
 };
 
 /**
